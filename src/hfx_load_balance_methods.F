@@ -25,9 +25,12 @@ MODULE hfx_load_balance_methods
                                               hfx_do_eval_forces
    USE kinds,                           ONLY: dp,&
                                               int_8
-   USE message_passing,                 ONLY: mp_para_env_type,&
+   USE message_passing,                 ONLY: mp_comm_split_type_shared,&
+                                              mp_comm_type,&
+                                              mp_para_env_type,&
                                               mp_request_type,&
-                                              mp_waitall
+                                              mp_waitall,&
+                                              mp_win_type
    USE parallel_rng_types,              ONLY: UNIFORM,&
                                               rng_stream_type
    USE particle_types,                  ONLY: particle_type
@@ -40,6 +43,9 @@ MODULE hfx_load_balance_methods
    PUBLIC :: hfx_load_balance, &
              hfx_update_load_balance, &
              collect_load_balance_info, cost_model, p1_energy, p2_energy, p3_energy
+
+   PUBLIC :: build_hfx_block_pairs, hfx_can_use_shared_queue, hfx_claim_work_range, &
+             hfx_decode_work_block, hfx_init_queue_blocks
 
    CHARACTER(LEN=*), PARAMETER, PRIVATE :: moduleN = 'hfx_load_balance_methods'
 
@@ -73,6 +79,127 @@ MODULE hfx_load_balance_methods
 !***
 
 CONTAINS
+
+! **************************************************************************************************
+!> \brief Check whether every MPI rank can use the same shared-memory work counters.
+!> \param para_env HFX communicator
+!> \param n_threads requested OpenMP thread count per rank
+!> \return whether the current communicator supports the shared queue
+! **************************************************************************************************
+   FUNCTION hfx_can_use_shared_queue(para_env, n_threads) RESULT(available)
+      TYPE(mp_para_env_type), INTENT(IN)                 :: para_env
+      INTEGER, INTENT(IN)                                :: n_threads
+      LOGICAL                                            :: available
+
+      TYPE(mp_comm_type)                                 :: node_comm
+
+      available = .FALSE.
+      IF (n_threads /= 1 .OR. para_env%num_pe <= 1) RETURN
+      CALL node_comm%from_split_type(para_env, mp_comm_split_type_shared, key=para_env%mepos)
+      available = node_comm%num_pe == para_env%num_pe
+      CALL node_comm%free()
+   END FUNCTION hfx_can_use_shared_queue
+
+! **************************************************************************************************
+!> \brief Initialize contiguous atom blocks for a single-threaded rank using the work queue.
+!> \param x_data HFX data owning the partition
+!> \param natom number of atoms
+! **************************************************************************************************
+   SUBROUTINE hfx_init_queue_blocks(x_data, natom)
+      TYPE(hfx_type), INTENT(INOUT)                      :: x_data
+      INTEGER, INTENT(IN)                                :: natom
+
+      INTEGER                                            :: block_size, i, nblocks
+
+      IF (x_data%load_balance_parameter%blocks_initialized) RETURN
+      block_size = x_data%load_balance_parameter%block_size
+      nblocks = (natom - 1)/block_size + 1
+      ALLOCATE (x_data%blocks(nblocks), x_data%pmax_block(nblocks, nblocks))
+      DO i = 1, nblocks
+         x_data%blocks(i)%istart = (i - 1)*block_size + 1
+         x_data%blocks(i)%iend = MIN(i*block_size, natom)
+      END DO
+      x_data%pmax_block = 0.0_dp
+      x_data%load_balance_parameter%nblocks = nblocks
+      x_data%load_balance_parameter%blocks_initialized = .TRUE.
+   END SUBROUTINE hfx_init_queue_blocks
+
+! **************************************************************************************************
+!> \brief Claim a half-open range of block jobs from the shared queue.
+!> \param window shared queue window, with the block counter at rank zero and offset zero
+!> \param chunk maximum number of jobs in a claim
+!> \param njobs total candidate block jobs
+!> \param first first job index
+!> \param last exclusive end index, equal to first on exhaustion
+! **************************************************************************************************
+   SUBROUTINE hfx_claim_work_range(window, chunk, njobs, first, last)
+      TYPE(mp_win_type), INTENT(IN)                      :: window
+      INTEGER(int_8), INTENT(IN)                         :: chunk, njobs
+      INTEGER(int_8), INTENT(OUT)                        :: first, last
+
+      CALL window%fetch_add(chunk, first, 0, 0)
+      first = MIN(first, njobs)
+      last = MIN(first + chunk, njobs)
+   END SUBROUTINE hfx_claim_work_range
+
+! **************************************************************************************************
+!> \brief Decode the two block pairs selected by a zero-based quartet job index.
+!> \param work_pairs block indices in traversal order
+!> \param npairs number of entries in work_pairs
+!> \param job zero-based quartet job index
+!> \param a first bra block
+!> \param b second bra block
+!> \param c first ket block
+!> \param d second ket block
+! **************************************************************************************************
+   PURE SUBROUTINE hfx_decode_work_block(work_pairs, npairs, job, a, b, c, d)
+      INTEGER, INTENT(IN)                                :: work_pairs(:, :), npairs
+      INTEGER(int_8), INTENT(IN)                         :: job
+      INTEGER, INTENT(OUT)                               :: a, b, c, d
+
+      INTEGER(int_8)                                     :: bra, ket
+
+      bra = job/npairs + 1
+      ket = MODULO(job, INT(npairs, int_8)) + 1
+      a = work_pairs(1, bra)
+      b = work_pairs(2, bra)
+      c = work_pairs(1, ket)
+      d = work_pairs(2, ket)
+   END SUBROUTINE hfx_decode_work_block
+
+! **************************************************************************************************
+!> \brief Enumerate block pairs with at least one atom pair surviving the geometry screen.
+!> \param blocks atom ranges in the existing HFX partition
+!> \param atomic_pairs retained atom pairs
+!> \param work_pairs block indices in traversal order
+!> \param npairs number of entries in work_pairs
+! **************************************************************************************************
+   SUBROUTINE build_hfx_block_pairs(blocks, atomic_pairs, work_pairs, npairs)
+      TYPE(hfx_block_range_type), INTENT(IN)             :: blocks(:)
+      LOGICAL, INTENT(IN)                                :: atomic_pairs(:, :)
+      INTEGER, ALLOCATABLE, INTENT(OUT)                  :: work_pairs(:, :)
+      INTEGER, INTENT(OUT)                               :: npairs
+
+      INTEGER                                            :: first_i, i, j, last_i
+      INTEGER, ALLOCATABLE                               :: larger(:, :)
+
+      ALLOCATE (work_pairs(2, SIZE(blocks)))
+      npairs = 0
+      DO i = 1, SIZE(blocks)
+         first_i = blocks(i)%istart
+         last_i = blocks(i)%iend
+         DO j = i, SIZE(blocks)
+            IF (.NOT. ANY(atomic_pairs(blocks(j)%istart:blocks(j)%iend, first_i:last_i))) CYCLE
+            IF (npairs == SIZE(work_pairs, 2)) THEN
+               ALLOCATE (larger(2, 2*npairs))
+               larger(:, :npairs) = work_pairs
+               CALL MOVE_ALLOC(larger, work_pairs)
+            END IF
+            npairs = npairs + 1
+            work_pairs(:, npairs) = [i, j]
+         END DO
+      END DO
+   END SUBROUTINE build_hfx_block_pairs
 
 ! **************************************************************************************************
 !> \brief Distributes the computation of eri's to all available processes.

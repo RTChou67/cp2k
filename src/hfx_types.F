@@ -515,6 +515,10 @@ MODULE hfx_types
       INTEGER, DIMENSION(:), POINTER           :: block_offset => NULL()
       TYPE(hfx_block_range_type), DIMENSION(:), &
          POINTER      :: blocks => NULL()
+      ! Keep block ownership and traversal order for replay of the compressed energy ERIs.
+      INTEGER, ALLOCATABLE                     :: energy_work_pairs(:, :)
+      INTEGER(int_8), ALLOCATABLE              :: energy_work_ranges(:, :)
+      INTEGER                                  :: n_energy_work_pairs = 0, n_energy_work_ranges = 0
       TYPE(hfx_task_list_type), DIMENSION(:), &
          POINTER        :: task_list => NULL()
       REAL(dp), DIMENSION(:, :), POINTER        :: pmax_atom => NULL(), pmax_atom_forces => NULL()

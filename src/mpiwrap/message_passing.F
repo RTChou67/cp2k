@@ -675,6 +675,8 @@ MODULE message_passing
       PROCEDURE, PUBLIC, PASS(win), NON_OVERRIDABLE :: lock_all => mp_win_lock_all
       PROCEDURE, PUBLIC, PASS(win), NON_OVERRIDABLE :: unlock_all => mp_win_unlock_all
       PROCEDURE, PUBLIC, PASS(win), NON_OVERRIDABLE :: flush_all => mp_win_flush_all
+      PROCEDURE, PUBLIC, PASS(win), NON_OVERRIDABLE :: create_shared_counters => mp_win_create_shared_counters
+      PROCEDURE, PUBLIC, PASS(win), NON_OVERRIDABLE :: fetch_add => mp_win_fetch_add
    END TYPE
 
    TYPE mp_file_type
@@ -4931,6 +4933,81 @@ CONTAINS
 #endif
          CALL mp_timestop(handle)
       END SUBROUTINE mp_win_flush_all
+
+! **************************************************************************************************
+!> \brief Allocate zeroed integer counters on a shared-memory communicator and open an access epoch.
+!> \param win shared window, to be unlocked and freed by the caller
+!> \param comm node-local communicator
+!> \param count number of counters allocated on this rank
+! **************************************************************************************************
+      SUBROUTINE mp_win_create_shared_counters(win, comm, count)
+         CLASS(mp_win_type), INTENT(INOUT)                  :: win
+         CLASS(mp_comm_type), INTENT(IN)                    :: comm
+         INTEGER, INTENT(IN)                                :: count
+#if defined(__parallel)
+         INTEGER                                            :: ierr
+         INTEGER(MPI_ADDRESS_KIND)                          :: bytes
+#if !defined(__MPI_F08)
+         INTEGER(MPI_ADDRESS_KIND)                          :: address
+#endif
+         INTEGER(int_8), POINTER                            :: counters(:)
+         TYPE(C_PTR)                                        :: base
+
+         bytes = INT(count, MPI_ADDRESS_KIND)*int_8_size
+#if defined(__MPI_F08)
+         CALL mpi_win_allocate_shared(bytes, int_8_size, MPI_INFO_NULL, comm%handle, base, win%handle, ierr)
+#else
+         CALL mpi_win_allocate_shared(bytes, int_8_size, MPI_INFO_NULL, comm%handle, address, win%handle, ierr)
+#endif
+         IF (ierr /= 0) CALL mp_stop(ierr, "mpi_win_allocate_shared @ mp_win_create_shared_counters")
+         CALL add_perf(perf_id=20, count=1)
+         CALL win%lock_all()
+         IF (count > 0) THEN
+#if !defined(__MPI_F08)
+            base = TRANSFER(address, base)
+#endif
+            CALL C_F_POINTER(base, counters, [count])
+            counters(:) = 0_int_8
+         END IF
+         CALL mpi_win_sync(win%handle, ierr)
+         IF (ierr /= 0) CALL mp_stop(ierr, "mpi_win_sync @ mp_win_create_shared_counters")
+         CALL comm%sync()
+#else
+         MARK_USED(comm)
+         MARK_USED(count)
+         win%handle = mp_win_null_handle
+#endif
+      END SUBROUTINE mp_win_create_shared_counters
+
+! **************************************************************************************************
+!> \brief Increment an integer window element and return its previous value.
+!> \param win window in a passive-target access epoch
+!> \param increment increment to add
+!> \param previous value before the increment
+!> \param rank owner of the window element
+!> \param displacement zero-based index in the target window
+! **************************************************************************************************
+      SUBROUTINE mp_win_fetch_add(win, increment, previous, rank, displacement)
+         CLASS(mp_win_type), INTENT(IN)                     :: win
+         INTEGER(int_8), INTENT(IN)                         :: increment
+         INTEGER, INTENT(IN)                                :: rank, displacement
+         INTEGER(int_8), INTENT(OUT)                        :: previous
+#if defined(__parallel)
+         INTEGER                                            :: ierr
+
+         CALL mpi_fetch_and_op(increment, previous, MPI_INTEGER8, rank, &
+                               INT(displacement, mpi_address_kind), MPI_SUM, win%handle, ierr)
+         IF (ierr /= 0) CALL mp_stop(ierr, "mpi_fetch_and_op @ mp_win_fetch_add")
+         CALL mpi_win_flush(rank, win%handle, ierr)
+         IF (ierr /= 0) CALL mp_stop(ierr, "mpi_win_flush @ mp_win_fetch_add")
+#else
+         MARK_USED(win)
+         MARK_USED(increment)
+         MARK_USED(rank)
+         MARK_USED(displacement)
+         previous = 0_int_8
+#endif
+      END SUBROUTINE mp_win_fetch_add
 
 ! **************************************************************************************************
 !> \brief Window lock

@@ -33,6 +33,7 @@ MODULE four_center_integral_methods
    USE integral_library_types,          ONLY: coulomb_operator_type
    USE kinds,                           ONLY: dp,&
                                               int_8
+   USE message_passing,                 ONLY: mp_win_type
    USE orbital_pointers,                ONLY: nco,&
                                               ncoset,&
                                               nso
@@ -438,6 +439,8 @@ CONTAINS
 !> \param density_virial cell derivative already contracted with the exchange density
 !> \param direct_force contract Hermite forces with the density when AO force storage is unnecessary
 !> \param density_force force already contracted with the exchange density
+!> \param primitive_queue optional window of counters for primitive work
+!> \param queue_slot zero-based counter index in the window
 ! **************************************************************************************************
    SUBROUTINE forces4(context, ra, rb, rc, rd, npgfa, npgfb, npgfc, npgfd, &
                       la_min, la_max, lb_min, lb_max, &
@@ -454,7 +457,8 @@ CONTAINS
                       ede_buffer1, ede_buffer2, &
                       nimages, do_periodic, use_virial, ede_work_virial, &
                       ede_work2_virial, primitive_integrals_virial, &
-                      cart_estimate_virial, density, exchange_factor, density_virial, direct_force, density_force)
+                      cart_estimate_virial, density, exchange_factor, density_virial, direct_force, density_force, &
+                      primitive_queue, queue_slot)
 
       TYPE(four_center_integral_context_type), &
          INTENT(INOUT)                                   :: context
@@ -495,11 +499,16 @@ CONTAINS
       REAL(dp), INTENT(OUT)                              :: density_virial(3, 3)
       LOGICAL, INTENT(IN)                                :: direct_force
       REAL(dp), INTENT(OUT)                              :: density_force(12)
+      TYPE(mp_win_type), INTENT(IN), OPTIONAL            :: primitive_queue
+      INTEGER, INTENT(IN), OPTIONAL                      :: queue_slot
+
+      INTEGER(int_8), PARAMETER                          :: primitive_chunk_size = 8_int_8
 
       INTEGER :: ia, ib, ic, id, ipgf, jpgf, kpgf, la, lb, lc, ld, list_ij, list_kl, lower(4), &
          lpgf, ncart(4), ncoa, ncob, ncoc, ncod, nelements_ij, nelements_kl, nproducts, nsgfla, &
          nsgflb, nsgflc, nsgfld, nsoa, nsob, nsoc, nsod, s_offset_a, s_offset_b, s_offset_c, &
          s_offset_d, upper(4)
+      INTEGER(int_8)                                     :: first, last, nquartets, row_start
       LOGICAL                                            :: batch_virial, density_ready, &
                                                             force_integrals_ready, hermite, &
                                                             symmetric_strain, virial_initialized
@@ -543,137 +552,152 @@ CONTAINS
          virial_budget = primitive_budget/MAXVAL(SUM(ABS(cell%hmat), DIM=2))
       END IF
 
-      DO list_ij = 1, nelements_ij
-         ipgf = pgf_list_ij(list_ij)%ipgf
-         jpgf = pgf_list_ij(list_ij)%jpgf
+      nquartets = INT(nelements_ij, int_8)*nelements_kl
+      first = 0_int_8
+      last = nquartets
+      IF (PRESENT(primitive_queue)) THEN
+         CPASSERT(PRESENT(queue_slot))
+         CALL primitive_queue%fetch_add(primitive_chunk_size, first, 0, queue_slot)
+         last = MIN(first + primitive_chunk_size, nquartets)
+      END IF
 
-         DO list_kl = 1, nelements_kl
-            kpgf = pgf_list_kl(list_kl)%ipgf
-            lpgf = pgf_list_kl(list_kl)%jpgf
+      DO WHILE (first < last)
+         DO list_ij = INT(first/nelements_kl) + 1, INT((last - 1)/nelements_kl) + 1
+            ipgf = pgf_list_ij(list_ij)%ipgf
+            jpgf = pgf_list_ij(list_ij)%jpgf
 
-            CALL prepare_four_center_derivative_batch(context, pgf_list_ij(list_ij), pgf_list_kl(list_kl), nproducts, &
-                                                      log10_pmax, log10_eps_schwarz, neighbor_cells, cell, &
-                                                      potential_parameter, lower, upper, do_periodic, use_virial, &
-                                                      symmetric_strain, hermite)
-            IF (nproducts == 0) CYCLE
-            IF ((use_virial .OR. direct_force) .AND. (hermite .OR. symmetric_strain)) THEN
-               IF (.NOT. density_ready) THEN
-                  CALL prepare_hermite_density(primitive_density, density, exchange_factor, lower, upper, &
-                                               [npgfa, npgfb, npgfc, npgfd], [nsgfa, nsgfb, nsgfc, nsgfd], &
-                                               contraction_a, contraction_b, contraction_c, contraction_d)
-                  density_ready = .TRUE.
-               END IF
-               IF (hermite) THEN
-                  CALL select_hermite_density(primitive_density, [ipgf, jpgf, kpgf, lpgf], ncart, force_budget, virial_budget)
-               END IF
-            END IF
-            IF (symmetric_strain .OR. hermite) THEN
-               CALL prepare_hermite_batch(context, lower, upper, symmetric_strain, cell, use_virial, &
-                                          primitive_density, density_virial, all_s, direct_force, density_force)
-            END IF
-            IF (symmetric_strain) THEN
-               neris_tmp = neris_tmp + 12_int_8*nproducts
-               IF (use_virial .OR. direct_force) weight = ssss_density_weight(primitive_density, ipgf, jpgf, kpgf, lpgf)
-               IF (use_virial) THEN
-                  ! For all-s, the strain derivative already bounds the final virial.
-                  IF (ABS(weight)*MAXVAL(ABS(all_s(10:15))) > primitive_budget) THEN
-                     density_virial(:, 1) = density_virial(:, 1) + weight*all_s(10:12)
-                     density_virial(2:3, 2) = density_virial(2:3, 2) + weight*all_s(13:14)
-                     density_virial(3, 3) = density_virial(3, 3) + weight*all_s(15)
+            row_start = INT(list_ij - 1, int_8)*nelements_kl
+            DO list_kl = INT(MAX(0_int_8, first - row_start)) + 1, INT(MIN(INT(nelements_kl, int_8), last - row_start))
+               kpgf = pgf_list_kl(list_kl)%ipgf
+               lpgf = pgf_list_kl(list_kl)%jpgf
+
+               CALL prepare_four_center_derivative_batch(context, pgf_list_ij(list_ij), pgf_list_kl(list_kl), nproducts, &
+                                                         log10_pmax, log10_eps_schwarz, neighbor_cells, cell, &
+                                                         potential_parameter, lower, upper, do_periodic, use_virial, &
+                                                         symmetric_strain, hermite)
+               IF (nproducts == 0) CYCLE
+               IF ((use_virial .OR. direct_force) .AND. (hermite .OR. symmetric_strain)) THEN
+                  IF (.NOT. density_ready) THEN
+                     CALL prepare_hermite_density(primitive_density, density, exchange_factor, lower, upper, &
+                                                  [npgfa, npgfb, npgfc, npgfd], [nsgfa, nsgfb, nsgfc, nsgfd], &
+                                                  contraction_a, contraction_b, contraction_c, contraction_d)
+                     density_ready = .TRUE.
+                  END IF
+                  IF (hermite) THEN
+                     CALL select_hermite_density(primitive_density, [ipgf, jpgf, kpgf, lpgf], ncart, force_budget, virial_budget)
                   END IF
                END IF
-               tmp_max = max_contraction_val*MAX(MAXVAL(ABS(all_s(:9))), &
-                                                 MAXVAL(ABS(all_s(1:3) + all_s(4:6) + all_s(7:9))))
-               IF (.NOT. direct_force) cart_estimate = MAX(cart_estimate, tmp_max)
-               IF (tmp_max < eps_schwarz) CYCLE
-               IF (direct_force) THEN
-                  density_force(1:3) = density_force(1:3) + weight*all_s(1:3)
-                  density_force(7:12) = density_force(7:12) + weight*all_s(4:9)
-               ELSE
-                  ! Build AO forces for the shared screening and quantized force cache.
-                  DO id = 1, nsgfd
-                     DO ic = 1, nsgfc
-                        wcd = contraction_d(0)%weights(id, lpgf)*contraction_c(0)%weights(ic, kpgf)
-                        DO ib = 1, nsgfb
-                           wbcd = wcd*contraction_b(0)%weights(ib, jpgf)
-                           DO ia = 1, nsgfa
-                              weight = wbcd*contraction_a(0)%weights(ia, ipgf)
-                              primitive_integrals(ia, ib, ic, id, 1:3) = &
-                                 primitive_integrals(ia, ib, ic, id, 1:3) + weight*all_s(1:3)
-                              primitive_integrals(ia, ib, ic, id, 7:12) = &
-                                 primitive_integrals(ia, ib, ic, id, 7:12) + weight*all_s(4:9)
+               IF (symmetric_strain .OR. hermite) THEN
+                  CALL prepare_hermite_batch(context, lower, upper, symmetric_strain, cell, use_virial, &
+                                             primitive_density, density_virial, all_s, direct_force, density_force)
+               END IF
+               IF (symmetric_strain) THEN
+                  neris_tmp = neris_tmp + 12_int_8*nproducts
+                  IF (use_virial .OR. direct_force) weight = ssss_density_weight(primitive_density, ipgf, jpgf, kpgf, lpgf)
+                  IF (use_virial) THEN
+                     ! For all-s, the strain derivative already bounds the final virial.
+                     IF (ABS(weight)*MAXVAL(ABS(all_s(10:15))) > primitive_budget) THEN
+                        density_virial(:, 1) = density_virial(:, 1) + weight*all_s(10:12)
+                        density_virial(2:3, 2) = density_virial(2:3, 2) + weight*all_s(13:14)
+                        density_virial(3, 3) = density_virial(3, 3) + weight*all_s(15)
+                     END IF
+                  END IF
+                  tmp_max = max_contraction_val*MAX(MAXVAL(ABS(all_s(:9))), &
+                                                    MAXVAL(ABS(all_s(1:3) + all_s(4:6) + all_s(7:9))))
+                  IF (.NOT. direct_force) cart_estimate = MAX(cart_estimate, tmp_max)
+                  IF (tmp_max < eps_schwarz) CYCLE
+                  IF (direct_force) THEN
+                     density_force(1:3) = density_force(1:3) + weight*all_s(1:3)
+                     density_force(7:12) = density_force(7:12) + weight*all_s(4:9)
+                  ELSE
+                     ! Build AO forces for the shared screening and quantized force cache.
+                     DO id = 1, nsgfd
+                        DO ic = 1, nsgfc
+                           wcd = contraction_d(0)%weights(id, lpgf)*contraction_c(0)%weights(ic, kpgf)
+                           DO ib = 1, nsgfb
+                              wbcd = wcd*contraction_b(0)%weights(ib, jpgf)
+                              DO ia = 1, nsgfa
+                                 weight = wbcd*contraction_a(0)%weights(ia, ipgf)
+                                 primitive_integrals(ia, ib, ic, id, 1:3) = &
+                                    primitive_integrals(ia, ib, ic, id, 1:3) + weight*all_s(1:3)
+                                 primitive_integrals(ia, ib, ic, id, 7:12) = &
+                                    primitive_integrals(ia, ib, ic, id, 7:12) + weight*all_s(4:9)
+                              END DO
                            END DO
                         END DO
                      END DO
-                  END DO
+                  END IF
+                  CYCLE
                END IF
-               CYCLE
-            END IF
-            IF (hermite .AND. direct_force) THEN
-               neris_tmp = neris_tmp + 12_int_8*nproducts*PRODUCT(ncart)
-               CYCLE
-            END IF
-            IF (.NOT. force_integrals_ready) THEN
-               primitive_integrals = 0.0_dp
-               force_integrals_ready = .TRUE.
-            END IF
-            batch_virial = use_virial .AND. .NOT. hermite
-            IF (batch_virial .AND. .NOT. virial_initialized) THEN
-               primitive_integrals_virial = 0.0_dp
-               virial_initialized = .TRUE.
-            END IF
-            s_offset_a = 0
-            DO la = la_min, la_max
-               s_offset_b = 0
-               ncoa = nco(la)
-               nsgfla = SIZE(contraction_a(la)%weights, 1)
-               nsoa = nso(la)
+               IF (hermite .AND. direct_force) THEN
+                  neris_tmp = neris_tmp + 12_int_8*nproducts*PRODUCT(ncart)
+                  CYCLE
+               END IF
+               IF (.NOT. force_integrals_ready) THEN
+                  primitive_integrals = 0.0_dp
+                  force_integrals_ready = .TRUE.
+               END IF
+               batch_virial = use_virial .AND. .NOT. hermite
+               IF (batch_virial .AND. .NOT. virial_initialized) THEN
+                  primitive_integrals_virial = 0.0_dp
+                  virial_initialized = .TRUE.
+               END IF
+               s_offset_a = 0
+               DO la = la_min, la_max
+                  s_offset_b = 0
+                  ncoa = nco(la)
+                  nsgfla = SIZE(contraction_a(la)%weights, 1)
+                  nsoa = nso(la)
 
-               DO lb = lb_min, lb_max
-                  s_offset_c = 0
-                  ncob = nco(lb)
-                  nsgflb = SIZE(contraction_b(lb)%weights, 1)
-                  nsob = nso(lb)
+                  DO lb = lb_min, lb_max
+                     s_offset_c = 0
+                     ncob = nco(lb)
+                     nsgflb = SIZE(contraction_b(lb)%weights, 1)
+                     nsob = nso(lb)
 
-                  DO lc = lc_min, lc_max
-                     s_offset_d = 0
-                     ncoc = nco(lc)
-                     nsgflc = SIZE(contraction_c(lc)%weights, 1)
-                     nsoc = nso(lc)
+                     DO lc = lc_min, lc_max
+                        s_offset_d = 0
+                        ncoc = nco(lc)
+                        nsgflc = SIZE(contraction_c(lc)%weights, 1)
+                        nsoc = nso(lc)
 
-                     DO ld = ld_min, ld_max
-                        ncod = nco(ld)
-                        nsgfld = SIZE(contraction_d(ld)%weights, 1)
-                        nsod = nso(ld)
-                        tmp_max = 0.0_dp
-                        tmp_max_virial = 0.0_dp
-                        CALL evaluate_deriv_eri(context, &
-                                                la, lb, lc, ld, &
-                                                ncoa, ncob, ncoc, ncod, &
-                                                nsgfa, nsgfb, nsgfc, nsgfd, &
-                                                primitive_integrals, &
-                                                max_contraction_val, tmp_max, eps_schwarz, neris_tmp, &
-                                                s_offset_a, s_offset_b, s_offset_c, s_offset_d, &
-                                                nsgfla, nsgflb, nsgflc, nsgfld, nsoa, nsob, nsoc, nsod, &
-                                                contraction_a(la)%angular, contraction_b(lb)%angular, &
-                                                contraction_c(lc)%angular, contraction_d(ld)%angular, &
-                                                contraction_a(la)%weights(:, ipgf), contraction_b(lb)%weights(:, jpgf), &
-                                                contraction_c(lc)%weights(:, kpgf), contraction_d(ld)%weights(:, lpgf), &
-                                                ede_work, ede_work2, ede_work_forces, &
-                                                ede_buffer1, ede_buffer2, batch_virial, &
-                                                ede_work_virial, ede_work2_virial, &
-                                                primitive_integrals_virial, cell, tmp_max_virial)
-                        cart_estimate = MAX(tmp_max, cart_estimate)
-                        IF (batch_virial) cart_estimate_virial = MAX(tmp_max_virial, cart_estimate_virial)
-                        s_offset_d = s_offset_d + nsod*nsgfld
-                     END DO !ld
-                     s_offset_c = s_offset_c + nsoc*nsgflc
-                  END DO !lc
-                  s_offset_b = s_offset_b + nsob*nsgflb
-               END DO !lb
-               s_offset_a = s_offset_a + nsoa*nsgfla
-            END DO !la
+                        DO ld = ld_min, ld_max
+                           ncod = nco(ld)
+                           nsgfld = SIZE(contraction_d(ld)%weights, 1)
+                           nsod = nso(ld)
+                           tmp_max = 0.0_dp
+                           tmp_max_virial = 0.0_dp
+                           CALL evaluate_deriv_eri(context, &
+                                                   la, lb, lc, ld, &
+                                                   ncoa, ncob, ncoc, ncod, &
+                                                   nsgfa, nsgfb, nsgfc, nsgfd, &
+                                                   primitive_integrals, &
+                                                   max_contraction_val, tmp_max, eps_schwarz, neris_tmp, &
+                                                   s_offset_a, s_offset_b, s_offset_c, s_offset_d, &
+                                                   nsgfla, nsgflb, nsgflc, nsgfld, nsoa, nsob, nsoc, nsod, &
+                                                   contraction_a(la)%angular, contraction_b(lb)%angular, &
+                                                   contraction_c(lc)%angular, contraction_d(ld)%angular, &
+                                                   contraction_a(la)%weights(:, ipgf), contraction_b(lb)%weights(:, jpgf), &
+                                                   contraction_c(lc)%weights(:, kpgf), contraction_d(ld)%weights(:, lpgf), &
+                                                   ede_work, ede_work2, ede_work_forces, &
+                                                   ede_buffer1, ede_buffer2, batch_virial, &
+                                                   ede_work_virial, ede_work2_virial, &
+                                                   primitive_integrals_virial, cell, tmp_max_virial)
+                           cart_estimate = MAX(tmp_max, cart_estimate)
+                           IF (batch_virial) cart_estimate_virial = MAX(tmp_max_virial, cart_estimate_virial)
+                           s_offset_d = s_offset_d + nsod*nsgfld
+                        END DO !ld
+                        s_offset_c = s_offset_c + nsoc*nsgflc
+                     END DO !lc
+                     s_offset_b = s_offset_b + nsob*nsgflb
+                  END DO !lb
+                  s_offset_a = s_offset_a + nsoa*nsgfla
+               END DO !la
+            END DO
          END DO
+         IF (.NOT. PRESENT(primitive_queue)) EXIT
+         CALL primitive_queue%fetch_add(primitive_chunk_size, first, 0, queue_slot)
+         last = MIN(first + primitive_chunk_size, nquartets)
       END DO
 
       ! Translation invariance survives the common basis and radial contractions.

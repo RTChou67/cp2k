@@ -40,7 +40,11 @@ MODULE hfx_derivatives
                                               hfx_get_mult_cache_elements,&
                                               hfx_get_single_cache_element,&
                                               hfx_reset_cache_and_container
-   USE hfx_load_balance_methods,        ONLY: collect_load_balance_info,&
+   USE hfx_load_balance_methods,        ONLY: build_hfx_block_pairs,&
+                                              collect_load_balance_info,&
+                                              hfx_can_use_shared_queue,&
+                                              hfx_claim_work_range,&
+                                              hfx_decode_work_block,&
                                               hfx_load_balance,&
                                               hfx_update_load_balance
    USE hfx_pair_list_methods,           ONLY: build_atomic_pair_list,&
@@ -61,7 +65,9 @@ MODULE hfx_derivatives
                                               int_8
    USE machine,                         ONLY: m_walltime
    USE mathconstants,                   ONLY: fac
-   USE message_passing,                 ONLY: mp_para_env_type
+   USE message_passing,                 ONLY: mp_para_env_type,&
+                                              mp_request_type,&
+                                              mp_win_type
    USE orbital_pointers,                ONLY: nco,&
                                               ncoset,&
                                               nso
@@ -83,6 +89,14 @@ MODULE hfx_derivatives
    PUBLIC :: derivatives_four_center
 
    CHARACTER(LEN=*), PARAMETER, PRIVATE :: moduleN = 'hfx_derivatives'
+
+   TYPE :: hfx_pending_virial_type
+      INTEGER :: dims(4) = 0
+      REAL(dp) :: factor = 0.0_dp, density_bound = 0.0_dp
+      REAL(dp), ALLOCATABLE :: integrals(:)
+      TYPE(eri4_density_type), ALLOCATABLE :: density
+      TYPE(mp_request_type) :: request
+   END TYPE hfx_pending_virial_type
 
 !***
 
@@ -136,18 +150,19 @@ CONTAINS
          jatom_start, jkind, jset, k, k_atom, katom, katom_block, katom_end, katom_start
       INTEGER :: kind_kind_idx, kkind, kset, l_atom, l_max, latom, latom_block, latom_end, &
          latom_start, lkind, lset, max_am, max_pgf, max_set, my_bin_id, my_bin_size, my_nspins, &
-         my_thread_id, n_threads, natom, nbits, ncob, ncos_max, nints, nkimages, nkind, &
-         nneighbors, nseta, nsetb, nsgf_max, sgfb, shm_task_counter, shm_total_bins, swap_id, &
-         tmp_i4
-      INTEGER(int_8) :: atom_block, counter, estimate_to_store_int, max_val_memory, &
-         mem_compression_counter, mem_eris, mem_max_val, my_current_counter, my_istart, &
-         n_processes, nblocks, ncpu, neris_incore, neris_onthefly, neris_tmp, neris_total, &
-         nprim_ints, shm_neris_incore, shm_neris_onthefly, shm_neris_total, shm_nprim_ints, &
-         shm_stor_count_max_val, shm_storage_counter_integrals, stor_count_max_val, &
-         storage_counter_integrals, tmp_block, tmp_i8(6)
+         my_thread_id, n_threads, natom, nbits, nblock_pairs, ncob, ncos_max, nints, nkimages, &
+         nkind, nneighbors, nseta, nsetb, nsgf_max, queue_size, queue_slot, sgfb, &
+         shm_task_counter, shm_total_bins, swap_id, tmp_i4
+      INTEGER(int_8) :: atom_block, block_chunk, block_job, block_limit, block_stop, counter, &
+         estimate_to_store_int, max_val_memory, mem_compression_counter, mem_eris, mem_max_val, &
+         my_current_counter, my_istart, n_processes, nblock_jobs, nblocks, ncpu, neris_incore, &
+         neris_onthefly, neris_tmp, neris_total, next_block, nprim_ints, shm_neris_incore, &
+         shm_neris_onthefly, shm_neris_total, shm_nprim_ints, shm_stor_count_max_val, &
+         shm_storage_counter_integrals, stor_count_max_val, storage_counter_integrals, tmp_block, &
+         tmp_i8(6)
       INTEGER(int_8), ALLOCATABLE, DIMENSION(:)          :: tmp_task_list_cost
-      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: atom_of_kind, kind_of, last_sgf_global, &
-                                                            nimages, tmp_index
+      INTEGER, ALLOCATABLE                               :: work_pairs(:, :)
+      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: atom_of_kind, kind_of, nimages, tmp_index
       INTEGER, DIMENSION(:), POINTER :: la_max, la_min, lb_max, lb_min, lc_max, lc_min, ld_max, &
          ld_min, npgfa, npgfb, npgfc, npgfd, nsgfa, nsgfb, nsgfc, nsgfd, shm_block_offset
       INTEGER, DIMENSION(:, :), POINTER                  :: first_sgfb, offset_ac_set, &
@@ -158,16 +173,16 @@ CONTAINS
       INTEGER, SAVE                                      :: shm_number_of_p_entries
       LOGICAL :: bins_left, buffer_overflow, cached_forces, contract_forces, contract_virial, &
          direct_force, do_dynamic_load_balancing, do_it, do_periodic, do_print_load_balance_info, &
-         is_anti_symmetric, my_resp_only, screen_pmat_forces, treat_forces_in_core, &
-         use_disk_storage, with_resp_density
+         is_anti_symmetric, my_resp_only, owns_quartet, screen_pmat_forces, split_primitives, &
+         treat_forces_in_core, use_disk_storage, use_force_queue, with_resp_density
       LOGICAL, DIMENSION(:, :), POINTER                  :: shm_atomic_pair_list
-      REAL(dp) :: bintime_start, bintime_stop, cartesian_estimate, cartesian_estimate_virial, &
-         compression_factor, density_virial(3, 3), eps_schwarz, eps_storage, fac, &
-         force_terms(12, 2), hf_fraction, ln_10, log10_eps_schwarz, log10_pmax, log_2, &
-         max_contraction_val, max_val1, max_val2, max_val2_set, my_adiabatic_rescale_factor, &
-         pmax_atom, pmax_blocks, pmax_entry, pmax_tmp, ra(3), rab2, rb(3), rc(3), rcd2, rd(3), &
-         spherical_estimate, spherical_estimate_virial, symm_fac, tmp_virial(3, 3), &
-         virial_terms(3, 3, 2)
+      REAL(dp) :: ao_pair_size, bintime_start, bintime_stop, cartesian_estimate, &
+         cartesian_estimate_virial, compression_factor, density_virial(3, 3), eps_schwarz, &
+         eps_storage, fac, force_terms(12, 2), hf_fraction, ln_10, log10_eps_schwarz, log10_pmax, &
+         log_2, max_contraction_val, max_val1, max_val2, max_val2_set, &
+         my_adiabatic_rescale_factor, pmax_atom, pmax_blocks, pmax_entry, pmax_tmp, ra(3), rab2, &
+         rb(3), rc(3), rcd2, rd(3), spherical_estimate, spherical_estimate_virial, symm_fac, &
+         tmp_virial(3, 3), virial_terms(3, 3, 2)
       REAL(dp), ALLOCATABLE, DIMENSION(:) :: ede_buffer1, ede_buffer2, ede_work, ede_work2, &
          ede_work2_virial, ede_work_forces, ede_work_virial, primitive_forces, &
          primitive_forces_virial
@@ -193,6 +208,8 @@ CONTAINS
       TYPE(hfx_load_balance_type), POINTER               :: load_balance_parameter
       TYPE(hfx_memory_type), POINTER                     :: memory_parameter
       TYPE(hfx_p_kind), DIMENSION(:), POINTER            :: shm_initial_p
+      TYPE(hfx_pending_virial_type), ALLOCATABLE, &
+         ASYNCHRONOUS                                    :: pending_virials(:)
       TYPE(hfx_pgf_list), ALLOCATABLE, DIMENSION(:)      :: pgf_list_ij, pgf_list_kl
       TYPE(hfx_potential_type)                           :: potential_parameter
       TYPE(hfx_screen_coeff_type), DIMENSION(:, :), &
@@ -206,6 +223,8 @@ CONTAINS
       TYPE(hfx_task_list_type), DIMENSION(:), POINTER    :: shm_task_list, tmp_task_list
       TYPE(hfx_type), DIMENSION(:, :), POINTER           :: my_x_data
       TYPE(hfx_type), POINTER                            :: actual_x_data
+      TYPE(mp_win_type), POINTER                         :: quartet_queue
+      TYPE(mp_win_type), TARGET                          :: tile_window
       TYPE(pair_list_type)                               :: list_ij, list_kl
       TYPE(pair_set_list_type), ALLOCATABLE, &
          DIMENSION(:)                                    :: set_list_ij, set_list_kl
@@ -333,7 +352,7 @@ CONTAINS
 !$OMP  handle_main,hf_fraction,i_atom,iatom_end,iatom_start,ikind,integral_caches,integral_containers,&
 !$OMP  i_set_list_ij_start,i_set_list_ij_stop,i_set_list_kl_start,i_set_list_kl_stop,i_thread,ispin,iw,j_atom,jatom_end,&
 !$OMP  jatom_start,jkind,katom,k_atom,katom_block,katom_end,katom_start,kind_kind_idx,&
-!$OMP  kind_of,kkind,kset,la_max,la_min,last_sgf_global,latom,l_atom,&
+!$OMP  kind_of,kkind,kset,la_max,la_min,latom,l_atom,&
 !$OMP  latom_block,latom_end,latom_start,lb_max,lb_min,lc_max,lc_min,ld_max,&
 !$OMP  ld_min,list_ij,list_kl,lkind,ln_10,load_balance_parameter,log10_eps_schwarz,log10_pmax,&
 !$OMP  log_2,logger,lset,max_am,max_contraction,max_contraction_val,max_pgf,max_set,&
@@ -350,6 +369,9 @@ CONTAINS
 !$OMP  sgfb,spherical_estimate,spherical_estimate_virial,&
 !$OMP  sphi_b,&
 !$OMP  storage_counter_integrals,stor_count_max_val,swap_id,symm_fac,tmp_block,tmp_i8, tmp_i4,&
+!$OMP  ao_pair_size,block_chunk,block_job,block_limit,block_stop,nblock_jobs,nblock_pairs,next_block,&
+!$OMP  owns_quartet,pending_virials,quartet_queue,queue_size,queue_slot,split_primitives,&
+!$OMP  tile_window,use_force_queue,work_pairs,&
 !$OMP  tmp_index,tmp_r_1,tmp_r_2,tmp_screen_pgf1,tmp_screen_pgf2,tmp_task_list,tmp_task_list_cost,tmp_virial,&
 !$OMP  treat_forces_in_core,use_disk_storage,virial_terms,zeta,zetb,zetc,zetd)
 
@@ -410,14 +432,6 @@ CONTAINS
                                atom_of_kind=atom_of_kind, &
                                kind_of=kind_of)
 
-      !! Create helper arrray for mapping local basis functions to global ones
-      ALLOCATE (last_sgf_global(0:natom))
-      last_sgf_global(0) = 0
-      DO iatom = 1, natom
-         ikind = kind_of(iatom)
-         last_sgf_global(iatom) = last_sgf_global(iatom - 1) + basis_parameter(ikind)%nsgf_total
-      END DO
-
       ALLOCATE (max_contraction(max_set, natom))
 
       max_contraction = 0.0_dp
@@ -443,6 +457,13 @@ CONTAINS
 
       ncpu = para_env%num_pe
       n_processes = ncpu*n_threads
+      use_force_queue = .FALSE.
+      IF (.NOT. treat_forces_in_core .AND. load_balance_parameter%blocks_initialized) THEN
+         use_force_queue = hfx_can_use_shared_queue(para_env, n_threads)
+      END IF
+      split_primitives = .FALSE.
+      NULLIFY (quartet_queue)
+      queue_slot = 0
 
       !! initialize some counters
       neris_total = 0_int_8
@@ -542,7 +563,7 @@ CONTAINS
       CALL timeset(routineN//"_load", handle_load)
 !$OMP END MASTER
       !! Load balance the work
-      IF (actual_x_data%memory_parameter%recalc_forces) THEN
+      IF (actual_x_data%memory_parameter%recalc_forces .AND. .NOT. use_force_queue) THEN
          IF (actual_x_data%b_first_load_balance_forces) THEN
             CALL hfx_load_balance(actual_x_data, eps_schwarz, particle_set, max_set, para_env, &
                                   screen_coeffs_set, screen_coeffs_kind, &
@@ -801,12 +822,44 @@ CONTAINS
       END IF
 
       nblocks = load_balance_parameter%nblocks
+      IF (use_force_queue) THEN
+         CALL build_hfx_block_pairs(actual_x_data%blocks, shm_atomic_pair_list, work_pairs, nblock_pairs)
+         nblock_jobs = INT(nblock_pairs, int_8)**2
+         block_chunk = MAX(1_int_8, MIN(8_int_8, nblock_jobs/(8*ncpu)))
+         ! A replicated primitive counter requires a single shell quartet per job. Split that
+         ! finely when there are few block quartets, subject to the pending virial storage bound.
+         split_primitives = load_balance_parameter%block_size == 1 .AND. max_set == 1 .AND. &
+                            (nblock_jobs + nblock_pairs)/2 <= 4*ncpu .AND. nblock_jobs <= HUGE(queue_slot)
+         IF (use_virial .AND. split_primitives) THEN
+            ao_pair_size = 0.0_dp
+            DO i = 1, nblock_pairs
+               iatom = actual_x_data%blocks(work_pairs(1, i))%istart
+               jatom = actual_x_data%blocks(work_pairs(2, i))%istart
+               ao_pair_size = ao_pair_size + REAL(basis_parameter(kind_of(iatom))%nsgf_total, dp)* &
+                              basis_parameter(kind_of(jatom))%nsgf_total
+            END DO
+            split_primitives = 72.0_dp*ao_pair_size**2 <= 64*1024**2
+         END IF
+         queue_size = 1
+         IF (split_primitives) THEN
+            queue_size = INT(nblock_jobs)
+            IF (use_virial) THEN
+               ALLOCATE (pending_virials(queue_size))
+               density%blocks = 0.0_dp
+            END IF
+         END IF
+         CALL tile_window%create_shared_counters(para_env, MERGE(queue_size, 0, para_env%mepos == 0))
+      END IF
 
       bins_left = .TRUE.
       do_it = .TRUE.
       bin = 0
       DO WHILE (bins_left)
-         IF (.NOT. do_dynamic_load_balancing) THEN
+         IF (use_force_queue) THEN
+            IF (bin == 1) EXIT
+            bin = 1
+            distribution_forces => actual_x_data%distribution_forces(1)
+         ELSE IF (.NOT. do_dynamic_load_balancing) THEN
             bin = bin + 1
             IF (bin > my_bin_size) THEN
                do_it = .FALSE.
@@ -851,18 +904,43 @@ CONTAINS
          my_current_counter = 0
          IF (distribution_forces%number_of_atom_quartets == 0 .OR. &
              my_istart == -1_int_8) my_istart = nblocks**4
-         atomic_blocks: DO atom_block = my_istart, nblocks**4 - 1, n_processes
-            latom_block = INT(MODULO(atom_block, nblocks)) + 1
-            tmp_block = atom_block/nblocks
-            katom_block = INT(MODULO(tmp_block, nblocks)) + 1
-            IF (latom_block < katom_block) CYCLE atomic_blocks
-            tmp_block = tmp_block/nblocks
-            jatom_block = INT(MODULO(tmp_block, nblocks)) + 1
-            tmp_block = tmp_block/nblocks
-            iatom_block = INT(MODULO(tmp_block, nblocks)) + 1
-            IF (jatom_block < iatom_block) CYCLE atomic_blocks
-            my_current_counter = my_current_counter + 1
-            IF (my_current_counter > distribution_forces%number_of_atom_quartets) EXIT atomic_blocks
+         block_limit = nblocks**4 - 1
+         IF (use_force_queue) THEN
+            my_istart = 0
+            block_limit = nblock_jobs - 1
+            next_block = 0
+            block_stop = 0
+         END IF
+         atomic_blocks: DO atom_block = my_istart, block_limit, MERGE(1_int_8, n_processes, use_force_queue)
+            owns_quartet = .TRUE.
+            IF (use_force_queue) THEN
+               IF (split_primitives) THEN
+                  block_job = atom_block
+                  queue_slot = INT(block_job)
+                  owns_quartet = MODULO(block_job, ncpu) == para_env%mepos
+               ELSE
+                  IF (next_block == block_stop) THEN
+                     CALL hfx_claim_work_range(tile_window, block_chunk, nblock_jobs, next_block, block_stop)
+                     IF (next_block == block_stop) EXIT atomic_blocks
+                  END IF
+                  block_job = next_block
+                  next_block = next_block + 1
+               END IF
+               CALL hfx_decode_work_block(work_pairs, nblock_pairs, block_job, &
+                                          iatom_block, jatom_block, katom_block, latom_block)
+            ELSE
+               latom_block = INT(MODULO(atom_block, nblocks)) + 1
+               tmp_block = atom_block/nblocks
+               katom_block = INT(MODULO(tmp_block, nblocks)) + 1
+               IF (latom_block < katom_block) CYCLE atomic_blocks
+               tmp_block = tmp_block/nblocks
+               jatom_block = INT(MODULO(tmp_block, nblocks)) + 1
+               tmp_block = tmp_block/nblocks
+               iatom_block = INT(MODULO(tmp_block, nblocks)) + 1
+               IF (jatom_block < iatom_block) CYCLE atomic_blocks
+               my_current_counter = my_current_counter + 1
+               IF (my_current_counter > distribution_forces%number_of_atom_quartets) EXIT atomic_blocks
+            END IF
 
             iatom_start = actual_x_data%blocks(iatom_block)%istart
             iatom_end = actual_x_data%blocks(iatom_block)%iend
@@ -872,6 +950,7 @@ CONTAINS
             katom_end = actual_x_data%blocks(katom_block)%iend
             latom_start = actual_x_data%blocks(latom_block)%istart
             latom_end = actual_x_data%blocks(latom_block)%iend
+            IF (use_force_queue .AND. katom_start + latom_start > iatom_end + jatom_end) CYCLE atomic_blocks
 
             pmax_blocks = MAX(shm_pmax_block(katom_block, iatom_block) + &
                               shm_pmax_block(latom_block, jatom_block), &
@@ -1158,10 +1237,6 @@ CONTAINS
                         pmax_entry = EXP(log10_pmax*ln_10)
                         !! store current number of integrals, update total number and number of integrals in buffer
                         current_counter = nsgfa(iset)*nsgfb(jset)*nsgfc(kset)*nsgfd(lset)*12
-                        IF (buffer_overflow) THEN
-                           neris_onthefly = neris_onthefly + current_counter
-                        END IF
-
                         cached_forces = .NOT. buffer_overflow .AND. .NOT. actual_x_data%memory_parameter%recalc_forces
                         spherical_estimate_virial = 0.0_dp
                         cartesian_estimate_virial = 0.0_dp
@@ -1171,6 +1246,10 @@ CONTAINS
                                        SCALE(pmax_entry, -15) >= eps_schwarz .AND. &
                                        MAX(la_max(iset), lb_max(jset), lc_max(kset), ld_max(lset)) <= hermite_max_am .AND. &
                                        potential_parameter%potential_type /= do_potential_id
+                        IF (split_primitives .AND. .NOT. direct_force .AND. .NOT. owns_quartet) CYCLE
+                        IF (buffer_overflow .AND. owns_quartet) neris_onthefly = neris_onthefly + current_counter
+                        NULLIFY (quartet_queue)
+                        IF (split_primitives .AND. direct_force) quartet_queue => tile_window
                         IF (use_virial .OR. direct_force) THEN
                            CALL prefetch_quartet_density(density, &
                                                          [nsgfa(iset), nsgfb(jset), nsgfc(kset), nsgfd(lset)], &
@@ -1214,12 +1293,30 @@ CONTAINS
                                         ede_buffer1, ede_buffer2, &
                                         nimages, do_periodic, use_virial, ede_work_virial, ede_work2_virial, &
                                         primitive_forces_virial, &
-                                        cartesian_estimate_virial, density, fac, density_virial, direct_force, force_terms(:, 1))
+                                        cartesian_estimate_virial, density, fac, density_virial, direct_force, force_terms(:, 1), &
+                                        quartet_queue, queue_slot)
                            IF (use_virial) tmp_virial = tmp_virial - density_virial
 
                            nints = nsgfa(iset)*nsgfb(jset)*nsgfc(kset)*nsgfd(lset)*12
-                           neris_total = neris_total + nints
+                           IF (owns_quartet) neris_total = neris_total + nints
                            nprim_ints = nprim_ints + neris_tmp
+                           IF (use_virial .AND. ASSOCIATED(quartet_queue)) THEN
+                              ! Preserve the shell-level AO stress screen after summing the Libint fragments.
+                              ASSOCIATE (pending => pending_virials(queue_slot + 1))
+                                 ALLOCATE (pending%integrals(9*(nints/12)), source=0.0_dp)
+                                 IF (cartesian_estimate_virial /= 0.0_dp) THEN
+                                    pending%integrals(:) = primitive_forces_virial(:SIZE(pending%integrals))
+                                 END IF
+                                 IF (owns_quartet) THEN
+                                    pending%dims = [nsgfa(iset), nsgfb(jset), nsgfc(kset), nsgfd(lset)]
+                                    pending%density_bound = pmax_entry
+                                    pending%factor = fac
+                                    ALLOCATE (pending%density, source=density)
+                                 END IF
+                                 CALL para_env%isum(pending%integrals, pending%request)
+                              END ASSOCIATE
+                              cartesian_estimate_virial = 0.0_dp
+                           END IF
                            IF (direct_force) THEN
                               CALL add_four_center_forces(force, forces_map, force_terms(:, :1))
                               ! Libint contributions can still require AO contraction.
@@ -1334,24 +1431,9 @@ CONTAINS
                                                          full_density_alpha, full_density_beta, &
                                                          full_density_resp, full_density_resp_beta, is_anti_symmetric)
                         END IF
-                        DO ispin = 1, my_nspins
-                           IF (with_resp_density) THEN
-                              i = ispin + my_nspins
-                              CALL contract_derivative_density(nsgfa(iset), nsgfb(jset), nsgfc(kset), nsgfd(lset), &
-                                                               density%blocks(:, 1, ispin), density%blocks(:, 2, ispin), &
-                                                               density%blocks(:, 3, ispin), density%blocks(:, 4, ispin), fac, &
-                                                               primitive_forces, primitive_forces_virial, contract_forces, &
-                                                               contract_virial, force_terms(:, ispin), virial_terms(:, :, ispin), &
-                                                               density%blocks(:, 1, i), density%blocks(:, 2, i), &
-                                                               density%blocks(:, 3, i), density%blocks(:, 4, i), my_resp_only)
-                           ELSE
-                              CALL contract_derivative_density(nsgfa(iset), nsgfb(jset), nsgfc(kset), nsgfd(lset), &
-                                                               density%blocks(:, 1, ispin), density%blocks(:, 2, ispin), &
-                                                               density%blocks(:, 3, ispin), density%blocks(:, 4, ispin), fac, &
-                                                               primitive_forces, primitive_forces_virial, contract_forces, &
-                                                               contract_virial, force_terms(:, ispin), virial_terms(:, :, ispin))
-                           END IF
-                        END DO
+                        CALL contract_quartet_density([nsgfa(iset), nsgfb(jset), nsgfc(kset), nsgfd(lset)], &
+                                                      density, fac, primitive_forces, primitive_forces_virial, &
+                                                      contract_forces, contract_virial, force_terms, virial_terms)
 
                         IF (contract_forces) CALL add_four_center_forces(force, forces_map, force_terms(:, :my_nspins))
                         IF (contract_virial) THEN
@@ -1371,6 +1453,28 @@ CONTAINS
          CALL timestop(handle_bin)
 !$OMP END MASTER
       END DO !bin
+
+      IF (use_force_queue) THEN
+         CALL tile_window%unlock_all()
+         CALL tile_window%free()
+         IF (split_primitives .AND. use_virial) THEN
+            DO i = 1, SIZE(pending_virials)
+               ASSOCIATE (pending => pending_virials(i))
+                  IF (.NOT. ALLOCATED(pending%integrals)) CYCLE
+                  CALL pending%request%wait()
+                  IF (.NOT. ALLOCATED(pending%density)) CYCLE
+                  IF (MAXVAL(ABS(pending%integrals))*pending%density_bound < eps_schwarz) CYCLE
+                  CALL contract_quartet_density(pending%dims, pending%density, pending%factor, &
+                                                primitive_forces, pending%integrals, .FALSE., .TRUE., force_terms, virial_terms)
+                  DO ispin = 1, my_nspins
+                     tmp_virial = tmp_virial - virial_terms(:, :, ispin)
+                  END DO
+               END ASSOCIATE
+            END DO
+            DEALLOCATE (pending_virials)
+         END IF
+         DEALLOCATE (work_pairs)
+      END IF
 
 !$OMP MASTER
       logger => cp_get_default_logger()
@@ -1452,6 +1556,11 @@ CONTAINS
          iw = cp_print_key_unit_nr(logger, hfx_section, "HF_INFO", &
                                    extension=".scfLog")
          IF (iw > 0) THEN
+            IF (split_primitives) THEN
+               WRITE (UNIT=iw, FMT='(T3,A)') "HFX_MEM_INFO| Force scheduling: MPI shared-memory primitive work queue"
+            ELSE IF (use_force_queue) THEN
+               WRITE (UNIT=iw, FMT='(T3,A)') "HFX_MEM_INFO| Force scheduling: MPI shared-memory atom-block work queue"
+            END IF
             WRITE (UNIT=iw, FMT="(/,(T3,A,T65,I16))") &
                "HFX_MEM_INFO| Number of cart. primitive DERIV's calculated:      ", shm_nprim_ints
 
@@ -1528,7 +1637,6 @@ CONTAINS
       CALL timestop(handle_main)
 !$OMP END MASTER
 !$OMP BARRIER
-      DEALLOCATE (last_sgf_global)
 !$OMP MASTER
       DEALLOCATE (full_density_alpha)
       IF (with_resp_density) THEN
@@ -1621,6 +1729,48 @@ CONTAINS
          END DO
       END DO
    END SUBROUTINE add_four_center_forces
+
+! **************************************************************************************************
+!> \brief Contract a shell quartet with each spin's exchange density.
+!> \param dims dimensions of the four AO sets
+!> \param density packed exchange density
+!> \param factor exchange and symmetry factor
+!> \param integrals AO force integrals
+!> \param stress AO strain integrals
+!> \param contract_forces whether to contract the force
+!> \param contract_virial whether to contract the virial
+!> \param force_terms density-weighted forces for each spin
+!> \param virial_terms density-weighted virials for each spin
+! **************************************************************************************************
+   SUBROUTINE contract_quartet_density(dims, density, factor, integrals, stress, contract_forces, contract_virial, &
+                                       force_terms, virial_terms)
+      INTEGER, INTENT(IN)                                :: dims(4)
+      TYPE(eri4_density_type), INTENT(IN)                :: density
+      REAL(dp), INTENT(IN)                               :: factor, integrals(*), stress(*)
+      LOGICAL, INTENT(IN)                                :: contract_forces, contract_virial
+      REAL(dp), INTENT(OUT)                              :: force_terms(12, 2), virial_terms(3, 3, 2)
+
+      INTEGER                                            :: response, spin
+
+      DO spin = 1, density%nspins
+         IF (SIZE(density%blocks, 3) > density%nspins) THEN
+            response = spin + density%nspins
+            CALL contract_derivative_density(dims(1), dims(2), dims(3), dims(4), &
+                                             density%blocks(:, 1, spin), density%blocks(:, 2, spin), &
+                                             density%blocks(:, 3, spin), density%blocks(:, 4, spin), factor, &
+                                             integrals, stress, contract_forces, contract_virial, &
+                                             force_terms(:, spin), virial_terms(:, :, spin), &
+                                             density%blocks(:, 1, response), density%blocks(:, 2, response), &
+                                             density%blocks(:, 3, response), density%blocks(:, 4, response), density%response_only)
+         ELSE
+            CALL contract_derivative_density(dims(1), dims(2), dims(3), dims(4), &
+                                             density%blocks(:, 1, spin), density%blocks(:, 2, spin), &
+                                             density%blocks(:, 3, spin), density%blocks(:, 4, spin), factor, &
+                                             integrals, stress, contract_forces, contract_virial, &
+                                             force_terms(:, spin), virial_terms(:, :, spin))
+         END IF
+      END DO
+   END SUBROUTINE contract_quartet_density
 
 ! **************************************************************************************************
 !> \brief Fetch the four exchange blocks for each spin and response density.

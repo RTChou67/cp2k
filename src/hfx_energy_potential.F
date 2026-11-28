@@ -48,7 +48,12 @@ MODULE hfx_energy_potential
                                               hfx_get_single_cache_element,&
                                               hfx_reset_cache_and_container
    USE hfx_contract_block,              ONLY: contract_block
-   USE hfx_load_balance_methods,        ONLY: collect_load_balance_info,&
+   USE hfx_load_balance_methods,        ONLY: build_hfx_block_pairs,&
+                                              collect_load_balance_info,&
+                                              hfx_can_use_shared_queue,&
+                                              hfx_claim_work_range,&
+                                              hfx_decode_work_block,&
+                                              hfx_init_queue_blocks,&
                                               hfx_load_balance,&
                                               hfx_update_load_balance
    USE hfx_pair_list_methods,           ONLY: build_atomic_pair_list,&
@@ -88,7 +93,8 @@ MODULE hfx_energy_potential
                                               m_memory,&
                                               m_walltime
    USE mathconstants,                   ONLY: fac
-   USE message_passing,                 ONLY: mp_para_env_type
+   USE message_passing,                 ONLY: mp_para_env_type,&
+                                              mp_win_type
    USE offload_api,                     ONLY: offload_activate_chosen_device,&
                                               offload_get_chosen_device,&
                                               offload_set_chosen_device
@@ -175,17 +181,18 @@ CONTAINS
          l_max, latom, latom_block, latom_end, latom_set, latom_start, lkind, lset, ma, max_am, &
          max_pgf, max_set, mb, my_bin_id, my_bin_size, my_nspins, my_thread_id, n_threads, natom, &
          nbits, ncob, ncos_max, nints, nkimages, nkind, nla, nneighbors, nseta, nsetb, nsgf_max, &
-         pa, sgfb, shared_dev, shm_task_counter, shm_total_bins, swap_id, tmp_i4
-      INTEGER(int_8) :: atom_block, counter, estimate_to_store_int, max_val_memory, &
-         mb_size_buffers, mb_size_f, mb_size_p, mem_compression_counter, &
-         mem_compression_counter_disk, mem_eris, mem_eris_disk, mem_max_val, memsize_after, &
-         memsize_before, my_current_counter, my_istart, n_processes, nblocks, ncpu, neris_disk, &
-         neris_incore, neris_onthefly, neris_tmp, neris_total, nprim_ints, &
-         shm_mem_compression_counter, shm_neris_disk, shm_neris_incore, shm_neris_onthefly, &
-         shm_neris_total, shm_nprim_ints, shm_stor_count_int_disk, shm_stor_count_max_val, &
-         shm_storage_counter_integrals, stor_count_int_disk
-      INTEGER(int_8) :: stor_count_max_val, storage_counter_integrals, subtr_size_mb, tmp_block, &
-         tmp_i8(8)
+         pa, sgfb, shared_dev, shm_task_counter, shm_total_bins, swap_id, tmp_i4, work_range
+      INTEGER(int_8) :: atom_block, block_chunk, block_limit, block_stop, counter, &
+         estimate_to_store_int, max_val_memory, mb_size_buffers, mb_size_f, mb_size_p, &
+         mem_compression_counter, mem_compression_counter_disk, mem_eris, mem_eris_disk, &
+         mem_max_val, memsize_after, memsize_before, my_current_counter, my_istart, n_processes, &
+         nblock_jobs, nblocks, ncpu, neris_disk, neris_incore, neris_onthefly, neris_tmp, &
+         neris_total, next_block, nprim_ints, shm_mem_compression_counter, shm_neris_disk, &
+         shm_neris_incore, shm_neris_onthefly, shm_neris_total, shm_nprim_ints, &
+         shm_stor_count_int_disk
+      INTEGER(int_8) :: shm_stor_count_max_val, shm_storage_counter_integrals, &
+         stor_count_int_disk, stor_count_max_val, storage_counter_integrals, subtr_size_mb, &
+         tmp_block, tmp_i8(8)
       INTEGER(int_8), ALLOCATABLE, DIMENSION(:)          :: tmp_task_list_cost
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: first_set_of_atom, kind_of, &
                                                             last_sgf_global, nimages, tmp_index
@@ -200,8 +207,9 @@ CONTAINS
       LOGICAL :: bins_left, buffer_overflow, cp2k_was_compiled_with_cuda_offload, &
          cp2k_was_compiled_with_libGint, cp2k_was_compiled_with_libint, do_disk_storage, &
          do_dynamic_load_balancing, do_it, do_kpoints, do_p_screening, do_periodic, &
-         do_print_load_balance_info, is_anti_symmetric, ks_fully_occ, my_geo_change, screened, &
-         treat_lsd_in_core, use_disk_storage, use_libgint, use_libint, use_only_alpha_spin
+         do_print_load_balance_info, is_anti_symmetric, ks_fully_occ, my_geo_change, &
+         refill_work_queue, screened, treat_lsd_in_core, use_disk_storage, use_libgint, &
+         use_libint, use_only_alpha_spin, use_work_queue
       LOGICAL, DIMENSION(:, :), POINTER                  :: shm_atomic_pair_list
       REAL(dp) :: afac, bintime_start, bintime_stop, cartesian_estimate, compression_factor, &
          compression_factor_disk, ene_x_aa, ene_x_aa_diag, ene_x_bb, ene_x_bb_diag, eps_schwarz, &
@@ -246,6 +254,7 @@ CONTAINS
       TYPE(hfx_task_list_type), DIMENSION(:), POINTER    :: shm_task_list, tmp_task_list
       TYPE(hfx_type), POINTER                            :: actual_x_data, shm_master_x_data
       TYPE(kpoint_type), POINTER                         :: kpoints
+      TYPE(mp_win_type)                                  :: work_window
       TYPE(pair_list_type)                               :: list_ij, list_kl
       TYPE(pair_set_list_type), ALLOCATABLE, &
          DIMENSION(:)                                    :: set_list_ij, set_list_kl
@@ -391,6 +400,7 @@ CONTAINS
 !$OMP         nimages,ks_fully_occ,subtr_size_mb,use_disk_storage,counter,do_disk_storage,&
 !$OMP         maxval_container_disk,maxval_cache_disk,integral_containers_disk,integral_caches_disk,eps_schwarz,&
 !$OMP         log10_eps_schwarz,eps_storage,hf_fraction,buffer_overflow,logger,last_sgf_global,handle_getp,&
+!$OMP         block_chunk,block_limit,block_stop,next_block,nblock_jobs,refill_work_queue,use_work_queue,work_range,work_window,&
 !$OMP         fac,handle_load,do_dynamic_load_balancing,my_bin_size,maxval_container,integral_containers,maxval_cache,&
 !$OMP         integral_caches,tmp_task_list,tmp_task_list_cost,tmp_index,handle_main,coeffs_kind_max0,set_list_ij,&
 !$OMP         set_list_kl,iatom_start,iatom_end,jatom_start,jatom_end,nblocks,bins_left,do_it,distribution_energy,&
@@ -673,6 +683,22 @@ CONTAINS
       use_disk_storage = .FALSE.
       counter = 0_int_8
       do_disk_storage = memory_parameter%do_disk_storage
+      IF (my_geo_change) THEN
+         IF (ALLOCATED(actual_x_data%energy_work_pairs)) DEALLOCATE (actual_x_data%energy_work_pairs)
+         IF (ALLOCATED(actual_x_data%energy_work_ranges)) DEALLOCATE (actual_x_data%energy_work_ranges)
+         actual_x_data%n_energy_work_ranges = 0
+      END IF
+      use_work_queue = .FALSE.
+      IF (use_libint .AND. .NOT. use_libGint .AND. .NOT. do_disk_storage .AND. n_threads == 1) THEN
+         IF (ALLOCATED(actual_x_data%energy_work_ranges)) THEN
+            use_work_queue = .TRUE.
+         ELSE IF (memory_parameter%do_all_on_the_fly .AND. ALLOCATED(actual_x_data%energy_work_pairs)) THEN
+            use_work_queue = .TRUE.
+         ELSE IF (my_geo_change .OR. memory_parameter%do_all_on_the_fly) THEN
+            use_work_queue = hfx_can_use_shared_queue(para_env, n_threads)
+         END IF
+      END IF
+      refill_work_queue = use_work_queue .AND. (my_geo_change .OR. memory_parameter%do_all_on_the_fly)
       IF (do_disk_storage) THEN
          maxval_container_disk => actual_x_data%store_ints%maxval_container_disk
          maxval_cache_disk => actual_x_data%store_ints%maxval_cache_disk
@@ -865,7 +891,15 @@ CONTAINS
       CALL timeset(routineN//"_load", handle_load)
 !$OMP END MASTER
 !$OMP BARRIER
-      IF (my_geo_change) THEN
+      IF (use_work_queue) THEN
+         CALL hfx_init_queue_blocks(actual_x_data, natom)
+         ! Keep one timing bin for this rank. A later switch to binning requires a fresh distribution.
+         IF (SIZE(actual_x_data%distribution_energy) /= 1) THEN
+            DEALLOCATE (actual_x_data%distribution_energy)
+            ALLOCATE (actual_x_data%distribution_energy(1))
+         END IF
+         actual_x_data%b_first_load_balance_energy = .TRUE.
+      ELSE IF (my_geo_change) THEN
          IF (actual_x_data%b_first_load_balance_energy) THEN
             CALL hfx_load_balance(actual_x_data, eps_schwarz, particle_set, max_set, para_env, &
                                   screen_coeffs_set, screen_coeffs_kind, &
@@ -1062,7 +1096,7 @@ CONTAINS
 !$OMP END MASTER
 !$OMP BARRIER
 
-      IF (my_bin_size > 0) THEN
+      IF (my_bin_size > 0 .AND. .NOT. memory_parameter%do_all_on_the_fly) THEN
          maxval_container => actual_x_data%store_ints%maxval_container(1)
          maxval_cache => actual_x_data%store_ints%maxval_cache(1)
 
@@ -1118,6 +1152,22 @@ CONTAINS
 
       my_bin_size = SIZE(actual_x_data%distribution_energy)
       nblocks = load_balance_parameter%nblocks
+      IF (use_work_queue) THEN
+         IF (.NOT. ALLOCATED(actual_x_data%energy_work_pairs)) THEN
+            CALL build_hfx_block_pairs(actual_x_data%blocks, shm_atomic_pair_list, &
+                                       actual_x_data%energy_work_pairs, actual_x_data%n_energy_work_pairs)
+         END IF
+         nblock_jobs = INT(actual_x_data%n_energy_work_pairs, int_8)**2
+         IF (refill_work_queue) THEN
+            block_chunk = MAX(1_int_8, MIN(8_int_8, nblock_jobs/(8*ncpu)))
+            IF (.NOT. memory_parameter%do_all_on_the_fly) THEN
+               ! Keep the number of recorded claims proportional to the number of block pairs.
+               block_chunk = MAX(block_chunk, (INT(actual_x_data%n_energy_work_pairs, int_8) + 15)/16)
+               ALLOCATE (actual_x_data%energy_work_ranges(2, 0))
+            END IF
+            CALL work_window%create_shared_counters(para_env, MERGE(1, 0, para_env%mepos == 0))
+         END IF
+      END IF
 
       bins_left = .TRUE.
       do_it = .TRUE.
@@ -1125,7 +1175,11 @@ CONTAINS
       ! Main cycle starts here
       DO WHILE (bins_left)
          ! Check if this thread can run this bin
-         IF (.NOT. do_dynamic_load_balancing) THEN
+         IF (use_work_queue) THEN
+            IF (bin == 1) EXIT
+            bin = 1
+            distribution_energy => actual_x_data%distribution_energy(1)
+         ELSE IF (.NOT. do_dynamic_load_balancing) THEN
             bin = bin + 1
             IF (bin > my_bin_size) THEN
                do_it = .FALSE.
@@ -1171,18 +1225,47 @@ CONTAINS
          my_current_counter = 0
          IF (distribution_energy%number_of_atom_quartets == 0 .OR. &
              my_istart == -1_int_8) my_istart = nblocks**4
-         atomic_blocks: DO atom_block = my_istart, nblocks**4 - 1, n_processes
-            latom_block = INT(MODULO(atom_block, nblocks)) + 1
-            tmp_block = atom_block/nblocks
-            katom_block = INT(MODULO(tmp_block, nblocks)) + 1
-            IF (latom_block < katom_block) CYCLE atomic_blocks
-            tmp_block = tmp_block/nblocks
-            jatom_block = INT(MODULO(tmp_block, nblocks)) + 1
-            tmp_block = tmp_block/nblocks
-            iatom_block = INT(MODULO(tmp_block, nblocks)) + 1
-            IF (jatom_block < iatom_block) CYCLE atomic_blocks
-            my_current_counter = my_current_counter + 1
-            IF (my_current_counter > distribution_energy%number_of_atom_quartets) EXIT atomic_blocks
+         block_limit = nblocks**4 - 1
+         IF (use_work_queue) THEN
+            my_istart = 0
+            block_limit = nblock_jobs - 1
+            next_block = 0
+            block_stop = 0
+            work_range = 0
+         END IF
+         atomic_blocks: DO atom_block = my_istart, block_limit, MERGE(1_int_8, n_processes, use_work_queue)
+            IF (use_work_queue) THEN
+               IF (next_block == block_stop) THEN
+                  IF (refill_work_queue) THEN
+                     CALL hfx_claim_work_range(work_window, block_chunk, nblock_jobs, next_block, block_stop)
+                     IF (next_block == block_stop) EXIT atomic_blocks
+                     IF (ALLOCATED(actual_x_data%energy_work_ranges)) THEN
+                        CALL append_energy_work_range(actual_x_data%energy_work_ranges, actual_x_data%n_energy_work_ranges, &
+                                                      next_block, block_stop)
+                     END IF
+                  ELSE
+                     work_range = work_range + 1
+                     IF (work_range > actual_x_data%n_energy_work_ranges) EXIT atomic_blocks
+                     next_block = actual_x_data%energy_work_ranges(1, work_range)
+                     block_stop = actual_x_data%energy_work_ranges(2, work_range)
+                  END IF
+               END IF
+               CALL hfx_decode_work_block(actual_x_data%energy_work_pairs, actual_x_data%n_energy_work_pairs, next_block, &
+                                          iatom_block, jatom_block, katom_block, latom_block)
+               next_block = next_block + 1
+            ELSE
+               latom_block = INT(MODULO(atom_block, nblocks)) + 1
+               tmp_block = atom_block/nblocks
+               katom_block = INT(MODULO(tmp_block, nblocks)) + 1
+               IF (latom_block < katom_block) CYCLE atomic_blocks
+               tmp_block = tmp_block/nblocks
+               jatom_block = INT(MODULO(tmp_block, nblocks)) + 1
+               tmp_block = tmp_block/nblocks
+               iatom_block = INT(MODULO(tmp_block, nblocks)) + 1
+               IF (jatom_block < iatom_block) CYCLE atomic_blocks
+               my_current_counter = my_current_counter + 1
+               IF (my_current_counter > distribution_energy%number_of_atom_quartets) EXIT atomic_blocks
+            END IF
 
             iatom_start = actual_x_data%blocks(iatom_block)%istart
             iatom_end = actual_x_data%blocks(iatom_block)%iend
@@ -1192,6 +1275,7 @@ CONTAINS
             katom_end = actual_x_data%blocks(katom_block)%iend
             latom_start = actual_x_data%blocks(latom_block)%istart
             latom_end = actual_x_data%blocks(latom_block)%iend
+            IF (use_work_queue .AND. katom_start + latom_start > iatom_end + jatom_end) CYCLE atomic_blocks
 
             pmax_blocks = MAX(shm_pmax_block(katom_block, iatom_block), &
                               shm_pmax_block(latom_block, jatom_block), &
@@ -1769,6 +1853,10 @@ CONTAINS
          CALL timestop(handle_bin)
 !$OMP END MASTER
       END DO !bin
+      IF (refill_work_queue) THEN
+         CALL work_window%unlock_all()
+         CALL work_window%free()
+      END IF
 
       !!!
       ! IF running both libint and libGint, uses the values from libint to check libGint values
@@ -2123,6 +2211,9 @@ CONTAINS
          iw = cp_print_key_unit_nr(logger, hfx_section, "HF_INFO", &
                                    extension=".scfLog")
          IF (iw > 0) THEN
+            IF (use_work_queue) THEN
+               WRITE (UNIT=iw, FMT='(T3,A)') "HFX_MEM_INFO| ERI scheduling: MPI shared-memory atom-block work queue"
+            END IF
             WRITE (UNIT=iw, FMT="((T3,A,T60,I21))") &
                "HFX_MEM_INFO| Number of cart. primitive ERI's calculated:      ", shm_nprim_ints
 
@@ -2273,6 +2364,35 @@ CONTAINS
 
       CALL timestop(handle)
    END SUBROUTINE integrate_four_center
+
+! **************************************************************************************************
+!> \brief Record the jobs owned by this rank in the order in which the cache is filled.
+!> \param ranges half-open ranges of jobs
+!> \param nranges number of recorded ranges
+!> \param first first job of the current claim
+!> \param last exclusive end of the current claim
+! **************************************************************************************************
+   SUBROUTINE append_energy_work_range(ranges, nranges, first, last)
+      INTEGER(int_8), ALLOCATABLE, INTENT(INOUT)         :: ranges(:, :)
+      INTEGER, INTENT(INOUT)                             :: nranges
+      INTEGER(int_8), INTENT(IN)                         :: first, last
+
+      INTEGER(int_8), ALLOCATABLE                        :: larger(:, :)
+
+      IF (nranges > 0) THEN
+         IF (ranges(2, nranges) == first) THEN
+            ranges(2, nranges) = last
+            RETURN
+         END IF
+      END IF
+      IF (nranges == SIZE(ranges, 2)) THEN
+         ALLOCATE (larger(2, MAX(8, 2*nranges)))
+         larger(:, :nranges) = ranges
+         CALL MOVE_ALLOC(larger, ranges)
+      END IF
+      nranges = nranges + 1
+      ranges(:, nranges) = [first, last]
+   END SUBROUTINE append_energy_work_range
 
 ! **************************************************************************************************
 !> \brief Given a 2d index pair, this function returns a 1d index pair for
