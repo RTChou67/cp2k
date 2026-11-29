@@ -611,6 +611,7 @@ MODULE message_passing
       PROCEDURE, PUBLIC, PASS(comm), NON_OVERRIDABLE :: get_rank => mp_comm_rank
       PROCEDURE, PUBLIC, PASS(comm), NON_OVERRIDABLE :: get_ndims => mp_comm_get_ndims
       PROCEDURE, PUBLIC, PASS(comm), NON_OVERRIDABLE :: is_source => mp_comm_is_source
+      PROCEDURE, PUBLIC, PASS(comm), NON_OVERRIDABLE :: is_shared_memory_local => mp_comm_is_shared_memory_local
 
       ! Creation routines
       PROCEDURE, PRIVATE, PASS(sub_comm), NON_OVERRIDABLE :: mp_comm_split, mp_comm_split_direct
@@ -2601,6 +2602,22 @@ CONTAINS
          CALL mp_timestop(handle)
 
       END SUBROUTINE mp_comm_split_type
+! **************************************************************************************************
+!> \brief Check whether all ranks of a communicator share one MPI shared-memory domain.
+!> \param comm communicator to check
+!> \return whether every rank belongs to the same shared-memory domain
+!> \note Collective over comm.
+! **************************************************************************************************
+      FUNCTION mp_comm_is_shared_memory_local(comm) RESULT(is_local)
+         CLASS(mp_comm_type), INTENT(IN)                    :: comm
+         LOGICAL                                            :: is_local
+
+         TYPE(mp_comm_type)                                 :: node_comm
+
+         CALL node_comm%from_split_type(comm, mp_comm_split_type_shared, key=comm%mepos)
+         is_local = node_comm%num_pe == comm%num_pe
+         CALL node_comm%free()
+      END FUNCTION mp_comm_is_shared_memory_local
 ! **************************************************************************************************
 !> \brief Memory that is currently free on the node, per MPI rank of that node, in GB.
 !>

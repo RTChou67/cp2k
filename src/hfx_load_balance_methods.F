@@ -25,9 +25,7 @@ MODULE hfx_load_balance_methods
                                               hfx_do_eval_forces
    USE kinds,                           ONLY: dp,&
                                               int_8
-   USE message_passing,                 ONLY: mp_comm_split_type_shared,&
-                                              mp_comm_type,&
-                                              mp_para_env_type,&
+   USE message_passing,                 ONLY: mp_para_env_type,&
                                               mp_request_type,&
                                               mp_waitall,&
                                               mp_win_type
@@ -91,13 +89,9 @@ CONTAINS
       INTEGER, INTENT(IN)                                :: n_threads
       LOGICAL                                            :: available
 
-      TYPE(mp_comm_type)                                 :: node_comm
-
       available = .FALSE.
       IF (n_threads /= 1 .OR. para_env%num_pe <= 1) RETURN
-      CALL node_comm%from_split_type(para_env, mp_comm_split_type_shared, key=para_env%mepos)
-      available = node_comm%num_pe == para_env%num_pe
-      CALL node_comm%free()
+      available = para_env%is_shared_memory_local()
    END FUNCTION hfx_can_use_shared_queue
 
 ! **************************************************************************************************
