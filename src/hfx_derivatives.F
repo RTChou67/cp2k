@@ -151,7 +151,7 @@ CONTAINS
       INTEGER :: kind_kind_idx, kkind, kset, l_atom, l_max, latom, latom_block, latom_end, &
          latom_start, lkind, lset, max_am, max_pgf, max_set, my_bin_id, my_bin_size, my_nspins, &
          my_thread_id, n_threads, natom, nbits, nblock_pairs, ncob, ncos_max, nints, nkimages, &
-         nkind, nneighbors, nseta, nsetb, nsgf_max, queue_size, queue_slot, sgfb, &
+         nkind, nneighbors, nseta, nsetb, nsgf_max, pending_index, queue_size, queue_slot, sgfb, &
          shm_task_counter, shm_total_bins, swap_id, tmp_i4
       INTEGER(int_8) :: atom_block, block_chunk, block_job, block_limit, block_stop, counter, &
          estimate_to_store_int, max_val_memory, mem_compression_counter, mem_eris, mem_max_val, &
@@ -370,7 +370,7 @@ CONTAINS
 !$OMP  sphi_b,&
 !$OMP  storage_counter_integrals,stor_count_max_val,swap_id,symm_fac,tmp_block,tmp_i8, tmp_i4,&
 !$OMP  ao_pair_size,block_chunk,block_job,block_limit,block_stop,nblock_jobs,nblock_pairs,next_block,&
-!$OMP  owns_quartet,pending_virials,quartet_queue,queue_size,queue_slot,split_primitives,&
+!$OMP  owns_quartet,pending_index,pending_virials,quartet_queue,queue_size,queue_slot,split_primitives,&
 !$OMP  tile_window,use_force_queue,work_pairs,&
 !$OMP  tmp_index,tmp_r_1,tmp_r_2,tmp_screen_pgf1,tmp_screen_pgf2,tmp_task_list,tmp_task_list_cost,tmp_virial,&
 !$OMP  treat_forces_in_core,use_disk_storage,virial_terms,zeta,zetb,zetc,zetd)
@@ -1302,19 +1302,19 @@ CONTAINS
                            nprim_ints = nprim_ints + neris_tmp
                            IF (use_virial .AND. ASSOCIATED(quartet_queue)) THEN
                               ! Preserve the shell-level AO stress screen after summing the Libint fragments.
-                              ASSOCIATE (pending => pending_virials(queue_slot + 1))
-                                 ALLOCATE (pending%integrals(9*(nints/12)), source=0.0_dp)
-                                 IF (cartesian_estimate_virial /= 0.0_dp) THEN
-                                    pending%integrals(:) = primitive_forces_virial(:SIZE(pending%integrals))
-                                 END IF
-                                 IF (owns_quartet) THEN
-                                    pending%dims = [nsgfa(iset), nsgfb(jset), nsgfc(kset), nsgfd(lset)]
-                                    pending%density_bound = pmax_entry
-                                    pending%factor = fac
-                                    ALLOCATE (pending%density, source=density)
-                                 END IF
-                                 CALL para_env%isum(pending%integrals, pending%request)
-                              END ASSOCIATE
+                              pending_index = queue_slot + 1
+                              ALLOCATE (pending_virials(pending_index)%integrals(9*(nints/12)), source=0.0_dp)
+                              IF (cartesian_estimate_virial /= 0.0_dp) THEN
+                                 pending_virials(pending_index)%integrals(:) = &
+                                    primitive_forces_virial(:SIZE(pending_virials(pending_index)%integrals))
+                              END IF
+                              IF (owns_quartet) THEN
+                                 pending_virials(pending_index)%dims = [nsgfa(iset), nsgfb(jset), nsgfc(kset), nsgfd(lset)]
+                                 pending_virials(pending_index)%density_bound = pmax_entry
+                                 pending_virials(pending_index)%factor = fac
+                                 ALLOCATE (pending_virials(pending_index)%density, source=density)
+                              END IF
+                              CALL para_env%isum(pending_virials(pending_index)%integrals, pending_virials(pending_index)%request)
                               cartesian_estimate_virial = 0.0_dp
                            END IF
                            IF (direct_force) THEN
@@ -1459,17 +1459,16 @@ CONTAINS
          CALL tile_window%free()
          IF (split_primitives .AND. use_virial) THEN
             DO i = 1, SIZE(pending_virials)
-               ASSOCIATE (pending => pending_virials(i))
-                  IF (.NOT. ALLOCATED(pending%integrals)) CYCLE
-                  CALL pending%request%wait()
-                  IF (.NOT. ALLOCATED(pending%density)) CYCLE
-                  IF (MAXVAL(ABS(pending%integrals))*pending%density_bound < eps_schwarz) CYCLE
-                  CALL contract_quartet_density(pending%dims, pending%density, pending%factor, &
-                                                primitive_forces, pending%integrals, .FALSE., .TRUE., force_terms, virial_terms)
-                  DO ispin = 1, my_nspins
-                     tmp_virial = tmp_virial - virial_terms(:, :, ispin)
-                  END DO
-               END ASSOCIATE
+               IF (.NOT. ALLOCATED(pending_virials(i)%integrals)) CYCLE
+               CALL pending_virials(i)%request%wait()
+               IF (.NOT. ALLOCATED(pending_virials(i)%density)) CYCLE
+               IF (MAXVAL(ABS(pending_virials(i)%integrals))*pending_virials(i)%density_bound < eps_schwarz) CYCLE
+               CALL contract_quartet_density(pending_virials(i)%dims, pending_virials(i)%density, pending_virials(i)%factor, &
+                                             primitive_forces, pending_virials(i)%integrals, &
+                                             .FALSE., .TRUE., force_terms, virial_terms)
+               DO ispin = 1, my_nspins
+                  tmp_virial = tmp_virial - virial_terms(:, :, ispin)
+               END DO
             END DO
             DEALLOCATE (pending_virials)
          END IF
