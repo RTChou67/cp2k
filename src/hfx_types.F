@@ -1881,6 +1881,9 @@ CONTAINS
             DEALLOCATE (actual_x_data%neighbor_cells)
             DEALLOCATE (actual_x_data%distribution_energy)
             DEALLOCATE (actual_x_data%distribution_forces)
+            ! gfortran may skip allocatable components when deallocating the pointer array.
+            IF (ALLOCATED(actual_x_data%energy_work_pairs)) DEALLOCATE (actual_x_data%energy_work_pairs)
+            IF (ALLOCATED(actual_x_data%energy_work_ranges)) DEALLOCATE (actual_x_data%energy_work_ranges)
 
             IF (actual_x_data%load_balance_parameter%blocks_initialized) THEN
                DEALLOCATE (actual_x_data%blocks)
