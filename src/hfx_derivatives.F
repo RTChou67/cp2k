@@ -46,7 +46,8 @@ MODULE hfx_derivatives
                                               hfx_claim_work_range,&
                                               hfx_decode_work_block,&
                                               hfx_load_balance,&
-                                              hfx_update_load_balance
+                                              hfx_update_load_balance,&
+                                              hfx_work_queue_type
    USE hfx_pair_list_methods,           ONLY: build_atomic_pair_list,&
                                               build_pair_list
    USE hfx_screening_methods,           ONLY: update_pmax_mat
@@ -161,6 +162,8 @@ CONTAINS
          shm_storage_counter_integrals, stor_count_max_val, storage_counter_integrals, tmp_block, &
          tmp_i8(6)
       INTEGER(int_8), ALLOCATABLE, DIMENSION(:)          :: tmp_task_list_cost
+      INTEGER(int_8), ALLOCATABLE, TARGET                :: primitive_ranges(:, :)
+      INTEGER(int_8), CONTIGUOUS, POINTER                :: local_primitive_range(:)
       INTEGER, ALLOCATABLE                               :: work_pairs(:, :)
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: atom_of_kind, kind_of, nimages, tmp_index
       INTEGER, DIMENSION(:), POINTER :: la_max, la_min, lb_max, lb_min, lc_max, lc_min, ld_max, &
@@ -223,8 +226,8 @@ CONTAINS
       TYPE(hfx_task_list_type), DIMENSION(:), POINTER    :: shm_task_list, tmp_task_list
       TYPE(hfx_type), DIMENSION(:, :), POINTER           :: my_x_data
       TYPE(hfx_type), POINTER                            :: actual_x_data
+      TYPE(hfx_work_queue_type), TARGET                  :: tile_queue
       TYPE(mp_win_type), POINTER                         :: quartet_queue
-      TYPE(mp_win_type), TARGET                          :: tile_window
       TYPE(pair_list_type)                               :: list_ij, list_kl
       TYPE(pair_set_list_type), ALLOCATABLE, &
          DIMENSION(:)                                    :: set_list_ij, set_list_kl
@@ -277,6 +280,13 @@ CONTAINS
 
       n_threads = 1
 !$    n_threads = omp_get_max_threads()
+
+      use_force_queue = .FALSE.
+      IF (.NOT. my_x_data(irep, 1)%memory_parameter%treat_forces_in_core .AND. &
+          my_x_data(irep, 1)%load_balance_parameter%blocks_initialized) THEN
+         use_force_queue = hfx_can_use_shared_queue(para_env, n_threads)
+      END IF
+      split_primitives = .FALSE.
 
       shm_neris_total = 0
       shm_nprim_ints = 0
@@ -340,7 +350,9 @@ CONTAINS
 !$OMP                                  shm_pmax_atom,&
 !$OMP                                  use_virial,&
 !$OMP                                  do_print_load_balance_info,&
-!$OMP                                  nkimages,my_nspins,my_x_data)&
+!$OMP                                  nkimages,my_nspins,my_x_data, &
+!$OMP                                  use_force_queue,split_primitives,work_pairs,nblock_pairs,nblock_jobs, &
+!$OMP                                  tile_queue,primitive_ranges,pending_virials)&
 !$OMP  PRIVATE(actual_x_data,atomic_kind_set,atomic_offset_ac,atomic_offset_ad,atomic_offset_bc,&
 !$OMP  atomic_offset_bd,atom_of_kind,basis_info,&
 !$OMP  basis_parameter,bin,bins_left,bintime_start,bintime_stop,bits_max_val,buffer_left,buffer_overflow,cached_forces,buffer_size,&
@@ -369,9 +381,8 @@ CONTAINS
 !$OMP  sgfb,spherical_estimate,spherical_estimate_virial,&
 !$OMP  sphi_b,&
 !$OMP  storage_counter_integrals,stor_count_max_val,swap_id,symm_fac,tmp_block,tmp_i8, tmp_i4,&
-!$OMP  ao_pair_size,block_chunk,block_job,block_limit,block_stop,nblock_jobs,nblock_pairs,next_block,&
-!$OMP  owns_quartet,pending_index,pending_virials,quartet_queue,queue_size,queue_slot,split_primitives,&
-!$OMP  tile_window,use_force_queue,work_pairs,&
+!$OMP  ao_pair_size,block_chunk,block_job,block_limit,block_stop,next_block,&
+!$OMP  owns_quartet,pending_index,quartet_queue,queue_size,queue_slot,local_primitive_range,&
 !$OMP  tmp_index,tmp_r_1,tmp_r_2,tmp_screen_pgf1,tmp_screen_pgf2,tmp_task_list,tmp_task_list_cost,tmp_virial,&
 !$OMP  treat_forces_in_core,use_disk_storage,virial_terms,zeta,zetb,zetc,zetd)
 
@@ -457,12 +468,7 @@ CONTAINS
 
       ncpu = para_env%num_pe
       n_processes = ncpu*n_threads
-      use_force_queue = .FALSE.
-      IF (.NOT. treat_forces_in_core .AND. load_balance_parameter%blocks_initialized) THEN
-         use_force_queue = hfx_can_use_shared_queue(para_env, n_threads)
-      END IF
-      split_primitives = .FALSE.
-      NULLIFY (quartet_queue)
+      NULLIFY (quartet_queue, local_primitive_range)
       queue_slot = 0
 
       !! initialize some counters
@@ -701,7 +707,7 @@ CONTAINS
       END IF
 
       do_dynamic_load_balancing = .TRUE.
-      IF (n_threads == 1) do_dynamic_load_balancing = .FALSE.
+      IF (n_threads == 1 .OR. use_force_queue) do_dynamic_load_balancing = .FALSE.
 
       IF (do_dynamic_load_balancing) THEN
          my_bin_size = SIZE(actual_x_data%distribution_forces)
@@ -823,13 +829,13 @@ CONTAINS
 
       nblocks = load_balance_parameter%nblocks
       IF (use_force_queue) THEN
+!$OMP MASTER
          CALL build_hfx_block_pairs(actual_x_data%blocks, shm_atomic_pair_list, work_pairs, nblock_pairs)
          nblock_jobs = INT(nblock_pairs, int_8)**2
-         block_chunk = MAX(1_int_8, MIN(8_int_8, nblock_jobs/(8*ncpu)))
          ! A replicated primitive counter requires a single shell quartet per job. Split that
          ! finely when there are few block quartets, subject to the pending virial storage bound.
          split_primitives = load_balance_parameter%block_size == 1 .AND. max_set == 1 .AND. &
-                            (nblock_jobs + nblock_pairs)/2 <= 4*ncpu .AND. nblock_jobs <= HUGE(queue_slot)
+                            (nblock_jobs + nblock_pairs)/2 <= 4*n_processes .AND. nblock_jobs <= HUGE(queue_slot)
          IF (use_virial .AND. split_primitives) THEN
             ao_pair_size = 0.0_dp
             DO i = 1, nblock_pairs
@@ -843,12 +849,18 @@ CONTAINS
          queue_size = 1
          IF (split_primitives) THEN
             queue_size = INT(nblock_jobs)
+            IF (n_threads > 1) ALLOCATE (primitive_ranges(2, queue_size), source=0_int_8)
             IF (use_virial) THEN
                ALLOCATE (pending_virials(queue_size))
-               density%blocks = 0.0_dp
             END IF
          END IF
-         CALL tile_window%create_shared_counters(para_env, MERGE(queue_size, 0, para_env%mepos == 0))
+         IF (ncpu > 1) THEN
+            CALL tile_queue%window%create_shared_counters(para_env, MERGE(queue_size, 0, para_env%mepos == 0))
+         END IF
+!$OMP END MASTER
+!$OMP BARRIER
+         block_chunk = MAX(1_int_8, MIN(8_int_8, nblock_jobs/(8*n_processes)))
+         IF (split_primitives .AND. use_virial) density%blocks = 0.0_dp
       END IF
 
       bins_left = .TRUE.
@@ -917,10 +929,11 @@ CONTAINS
                IF (split_primitives) THEN
                   block_job = atom_block
                   queue_slot = INT(block_job)
-                  owns_quartet = MODULO(block_job, ncpu) == para_env%mepos
+                  owns_quartet = MODULO(block_job, ncpu) == para_env%mepos .AND. i_thread == 0
                ELSE
                   IF (next_block == block_stop) THEN
-                     CALL hfx_claim_work_range(tile_window, block_chunk, nblock_jobs, next_block, block_stop)
+                     CALL hfx_claim_work_range(tile_queue, block_chunk, ncpu > 1, n_threads, &
+                                               nblock_jobs, next_block, block_stop)
                      IF (next_block == block_stop) EXIT atomic_blocks
                   END IF
                   block_job = next_block
@@ -1248,8 +1261,11 @@ CONTAINS
                                        potential_parameter%potential_type /= do_potential_id
                         IF (split_primitives .AND. .NOT. direct_force .AND. .NOT. owns_quartet) CYCLE
                         IF (buffer_overflow .AND. owns_quartet) neris_onthefly = neris_onthefly + current_counter
-                        NULLIFY (quartet_queue)
-                        IF (split_primitives .AND. direct_force) quartet_queue => tile_window
+                        NULLIFY (quartet_queue, local_primitive_range)
+                        IF (split_primitives .AND. direct_force) THEN
+                           IF (ncpu > 1) quartet_queue => tile_queue%window
+                           IF (n_threads > 1) local_primitive_range => primitive_ranges(:, queue_slot + 1)
+                        END IF
                         IF (use_virial .OR. direct_force) THEN
                            CALL prefetch_quartet_density(density, &
                                                          [nsgfa(iset), nsgfb(jset), nsgfc(kset), nsgfd(lset)], &
@@ -1294,18 +1310,22 @@ CONTAINS
                                         nimages, do_periodic, use_virial, ede_work_virial, ede_work2_virial, &
                                         primitive_forces_virial, &
                                         cartesian_estimate_virial, density, fac, density_virial, direct_force, force_terms(:, 1), &
-                                        quartet_queue, queue_slot)
+                                        quartet_queue, queue_slot, local_primitive_range, n_threads)
                            IF (use_virial) tmp_virial = tmp_virial - density_virial
 
                            nints = nsgfa(iset)*nsgfb(jset)*nsgfc(kset)*nsgfd(lset)*12
                            IF (owns_quartet) neris_total = neris_total + nints
                            nprim_ints = nprim_ints + neris_tmp
-                           IF (use_virial .AND. ASSOCIATED(quartet_queue)) THEN
+                           IF (use_virial .AND. split_primitives .AND. direct_force) THEN
                               ! Preserve the shell-level AO stress screen after summing the Libint fragments.
                               pending_index = queue_slot + 1
-                              ALLOCATE (pending_virials(pending_index)%integrals(9*(nints/12)), source=0.0_dp)
+!$OMP CRITICAL(hfx_pending_virial)
+                              IF (.NOT. ALLOCATED(pending_virials(pending_index)%integrals)) THEN
+                                 ALLOCATE (pending_virials(pending_index)%integrals(9*(nints/12)), source=0.0_dp)
+                              END IF
                               IF (cartesian_estimate_virial /= 0.0_dp) THEN
                                  pending_virials(pending_index)%integrals(:) = &
+                                    pending_virials(pending_index)%integrals(:) + &
                                     primitive_forces_virial(:SIZE(pending_virials(pending_index)%integrals))
                               END IF
                               IF (owns_quartet) THEN
@@ -1314,7 +1334,10 @@ CONTAINS
                                  pending_virials(pending_index)%factor = fac
                                  ALLOCATE (pending_virials(pending_index)%density, source=density)
                               END IF
-                              CALL para_env%isum(pending_virials(pending_index)%integrals, pending_virials(pending_index)%request)
+!$OMP END CRITICAL(hfx_pending_virial)
+                              IF (n_threads == 1) THEN
+                                CALL para_env%isum(pending_virials(pending_index)%integrals, pending_virials(pending_index)%request)
+                              END IF
                               cartesian_estimate_virial = 0.0_dp
                            END IF
                            IF (direct_force) THEN
@@ -1455,12 +1478,23 @@ CONTAINS
       END DO !bin
 
       IF (use_force_queue) THEN
-         CALL tile_window%unlock_all()
-         CALL tile_window%free()
+!$OMP BARRIER
+!$OMP MASTER
+         IF (ncpu > 1) THEN
+            CALL tile_queue%window%unlock_all()
+            CALL tile_queue%window%free()
+         END IF
          IF (split_primitives .AND. use_virial) THEN
+            IF (n_threads > 1 .AND. ncpu > 1) THEN
+               ! MPI collectives must match by quartet index across ranks.
+               DO i = 1, SIZE(pending_virials)
+                  IF (.NOT. ALLOCATED(pending_virials(i)%integrals)) CYCLE
+                  CALL para_env%isum(pending_virials(i)%integrals, pending_virials(i)%request)
+               END DO
+            END IF
             DO i = 1, SIZE(pending_virials)
                IF (.NOT. ALLOCATED(pending_virials(i)%integrals)) CYCLE
-               CALL pending_virials(i)%request%wait()
+               IF (ncpu > 1) CALL pending_virials(i)%request%wait()
                IF (.NOT. ALLOCATED(pending_virials(i)%density)) CYCLE
                IF (MAXVAL(ABS(pending_virials(i)%integrals))*pending_virials(i)%density_bound < eps_schwarz) CYCLE
                CALL contract_quartet_density(pending_virials(i)%dims, pending_virials(i)%density, pending_virials(i)%factor, &
@@ -1472,7 +1506,9 @@ CONTAINS
             END DO
             DEALLOCATE (pending_virials)
          END IF
+         IF (ALLOCATED(primitive_ranges)) DEALLOCATE (primitive_ranges)
          DEALLOCATE (work_pairs)
+!$OMP END MASTER
       END IF
 
 !$OMP MASTER

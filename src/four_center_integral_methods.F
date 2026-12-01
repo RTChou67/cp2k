@@ -42,7 +42,7 @@ MODULE four_center_integral_methods
    IMPLICIT NONE
    PRIVATE
 
-   PUBLIC :: coulomb4, forces4, min_image_gap_sq
+   PUBLIC :: claim_eri_work_range, coulomb4, forces4, min_image_gap_sq
 
 CONTAINS
 
@@ -441,6 +441,8 @@ CONTAINS
 !> \param density_force force already contracted with the exchange density
 !> \param primitive_queue optional window of counters for primitive work
 !> \param queue_slot zero-based counter index in the window
+!> \param local_range optional range of primitive jobs shared by this rank's workers
+!> \param n_workers workers per rank, for batching MPI requests
 ! **************************************************************************************************
    SUBROUTINE forces4(context, ra, rb, rc, rd, npgfa, npgfb, npgfc, npgfd, &
                       la_min, la_max, lb_min, lb_max, &
@@ -458,7 +460,7 @@ CONTAINS
                       nimages, do_periodic, use_virial, ede_work_virial, &
                       ede_work2_virial, primitive_integrals_virial, &
                       cart_estimate_virial, density, exchange_factor, density_virial, direct_force, density_force, &
-                      primitive_queue, queue_slot)
+                      primitive_queue, queue_slot, local_range, n_workers)
 
       TYPE(four_center_integral_context_type), &
          INTENT(INOUT)                                   :: context
@@ -501,6 +503,8 @@ CONTAINS
       REAL(dp), INTENT(OUT)                              :: density_force(12)
       TYPE(mp_win_type), INTENT(IN), OPTIONAL            :: primitive_queue
       INTEGER, INTENT(IN), OPTIONAL                      :: queue_slot
+      INTEGER(int_8), INTENT(INOUT), OPTIONAL            :: local_range(2)
+      INTEGER, INTENT(IN), OPTIONAL                      :: n_workers
 
       INTEGER(int_8), PARAMETER                          :: primitive_chunk_size = 8_int_8
 
@@ -555,13 +559,17 @@ CONTAINS
       nquartets = INT(nelements_ij, int_8)*nelements_kl
       first = 0_int_8
       last = nquartets
-      IF (PRESENT(primitive_queue)) THEN
-         CPASSERT(PRESENT(queue_slot))
-         CALL primitive_queue%fetch_add(primitive_chunk_size, first, 0, queue_slot)
-         last = MIN(first + primitive_chunk_size, nquartets)
-      END IF
 
-      DO WHILE (first < last)
+      DO
+         IF (PRESENT(local_range)) THEN
+            CALL claim_eri_work_range(local_range, primitive_chunk_size, nquartets, first, last, &
+                                      primitive_queue, queue_slot, n_workers)
+         ELSE IF (PRESENT(primitive_queue)) THEN
+            CPASSERT(PRESENT(queue_slot))
+            CALL primitive_queue%fetch_add(primitive_chunk_size, first, 0, queue_slot)
+            last = MIN(first + primitive_chunk_size, nquartets)
+         END IF
+         IF (first >= last) EXIT
          DO list_ij = INT(first/nelements_kl) + 1, INT((last - 1)/nelements_kl) + 1
             ipgf = pgf_list_ij(list_ij)%ipgf
             jpgf = pgf_list_ij(list_ij)%jpgf
@@ -695,9 +703,7 @@ CONTAINS
                END DO !la
             END DO
          END DO
-         IF (.NOT. PRESENT(primitive_queue)) EXIT
-         CALL primitive_queue%fetch_add(primitive_chunk_size, first, 0, queue_slot)
-         last = MIN(first + primitive_chunk_size, nquartets)
+         IF (.NOT. (PRESENT(primitive_queue) .OR. PRESENT(local_range))) EXIT
       END DO
 
       ! Translation invariance survives the common basis and radial contractions.
@@ -711,5 +717,44 @@ CONTAINS
       END IF
       IF (symmetric_strain .AND. use_virial) CALL strain_to_cell_derivative(density_virial, cell)
    END SUBROUTINE forces4
+
+! **************************************************************************************************
+!> \brief Claim an integral batch, refilling from MPI only when the rank's range is empty.
+!> \param jobs next and exclusive end indices of the rank's current range
+!> \param chunk size of a thread claim
+!> \param total number of jobs
+!> \param first first job
+!> \param last exclusive end of the claim
+!> \param window optional MPI counter window
+!> \param slot counter index in the MPI window
+!> \param n_workers workers per rank
+! **************************************************************************************************
+   SUBROUTINE claim_eri_work_range(jobs, chunk, total, first, last, window, slot, n_workers)
+      INTEGER(int_8), INTENT(INOUT)                      :: jobs(2)
+      INTEGER(int_8), INTENT(IN)                         :: chunk, total
+      INTEGER(int_8), INTENT(OUT)                        :: first, last
+      TYPE(mp_win_type), INTENT(IN), OPTIONAL            :: window
+      INTEGER, INTENT(IN), OPTIONAL                      :: slot, n_workers
+
+      INTEGER(int_8)                                     :: batch
+
+!$OMP CRITICAL(eri_work_claim)
+      IF (jobs(1) == jobs(2) .AND. jobs(1) < total) THEN
+         IF (PRESENT(window)) THEN
+            CPASSERT(PRESENT(slot))
+            CPASSERT(PRESENT(n_workers))
+            batch = chunk*n_workers
+            CALL window%fetch_add(batch, jobs(1), 0, slot)
+            jobs(1) = MIN(jobs(1), total)
+            jobs(2) = jobs(1) + MIN(batch, total - jobs(1))
+         ELSE
+            jobs(2) = total
+         END IF
+      END IF
+      first = jobs(1)
+      last = first + MIN(chunk, jobs(2) - first)
+      jobs(1) = last
+!$OMP END CRITICAL(eri_work_claim)
+   END SUBROUTINE claim_eri_work_range
 
 END MODULE four_center_integral_methods

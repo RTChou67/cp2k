@@ -15,6 +15,7 @@ MODULE hfx_load_balance_methods
    USE cell_types,                      ONLY: cell_type
    USE cp_files,                        ONLY: close_file,&
                                               open_file
+   USE four_center_integral_methods,    ONLY: claim_eri_work_range
    USE hfx_pair_list_methods,           ONLY: build_atomic_pair_list,&
                                               build_pair_list
    USE hfx_types,                       ONLY: &
@@ -44,6 +45,11 @@ MODULE hfx_load_balance_methods
 
    PUBLIC :: build_hfx_block_pairs, hfx_can_use_shared_queue, hfx_claim_work_range, &
              hfx_decode_work_block, hfx_init_queue_blocks
+
+   TYPE, PUBLIC :: hfx_work_queue_type
+      TYPE(mp_win_type) :: window = mp_win_type()
+      INTEGER(int_8) :: jobs(2) = 0_int_8
+   END TYPE hfx_work_queue_type
 
    CHARACTER(LEN=*), PARAMETER, PRIVATE :: moduleN = 'hfx_load_balance_methods'
 
@@ -89,51 +95,63 @@ CONTAINS
       INTEGER, INTENT(IN)                                :: n_threads
       LOGICAL                                            :: available
 
-      available = .FALSE.
-      IF (n_threads /= 1 .OR. para_env%num_pe <= 1) RETURN
-      available = para_env%is_shared_memory_local()
+      available = n_threads > 1
+      IF (para_env%num_pe > 1) available = para_env%is_shared_memory_local()
    END FUNCTION hfx_can_use_shared_queue
 
 ! **************************************************************************************************
-!> \brief Initialize contiguous atom blocks for a single-threaded rank using the work queue.
-!> \param x_data HFX data owning the partition
+!> \brief Initialize contiguous atom blocks for the rank's HFX work queue.
+!> \param x_data HFX data for all threads of this rank
 !> \param natom number of atoms
 ! **************************************************************************************************
    SUBROUTINE hfx_init_queue_blocks(x_data, natom)
-      TYPE(hfx_type), INTENT(INOUT)                      :: x_data
+      TYPE(hfx_type), INTENT(INOUT)                      :: x_data(:)
       INTEGER, INTENT(IN)                                :: natom
 
-      INTEGER                                            :: block_size, i, nblocks
+      INTEGER                                            :: block_size, i, nblocks, thread
 
-      IF (x_data%load_balance_parameter%blocks_initialized) RETURN
-      block_size = x_data%load_balance_parameter%block_size
+      IF (x_data(1)%load_balance_parameter%blocks_initialized) RETURN
+      block_size = x_data(1)%load_balance_parameter%block_size
       nblocks = (natom - 1)/block_size + 1
-      ALLOCATE (x_data%blocks(nblocks), x_data%pmax_block(nblocks, nblocks))
+      ALLOCATE (x_data(1)%blocks(nblocks), x_data(1)%pmax_block(nblocks, nblocks))
       DO i = 1, nblocks
-         x_data%blocks(i)%istart = (i - 1)*block_size + 1
-         x_data%blocks(i)%iend = MIN(i*block_size, natom)
+         x_data(1)%blocks(i)%istart = (i - 1)*block_size + 1
+         x_data(1)%blocks(i)%iend = MIN(i*block_size, natom)
       END DO
-      x_data%pmax_block = 0.0_dp
-      x_data%load_balance_parameter%nblocks = nblocks
-      x_data%load_balance_parameter%blocks_initialized = .TRUE.
+      x_data(1)%pmax_block = 0.0_dp
+      DO thread = 1, SIZE(x_data)
+         IF (thread > 1) THEN
+            ALLOCATE (x_data(thread)%blocks(nblocks))
+            x_data(thread)%blocks(:) = x_data(1)%blocks
+         END IF
+         x_data(thread)%load_balance_parameter%nblocks = nblocks
+         x_data(thread)%load_balance_parameter%blocks_initialized = .TRUE.
+      END DO
    END SUBROUTINE hfx_init_queue_blocks
 
 ! **************************************************************************************************
 !> \brief Claim a half-open range of block jobs from the shared queue.
-!> \param window shared queue window, with the block counter at rank zero and offset zero
-!> \param chunk maximum number of jobs in a claim
+!> \param queue rank-local range and optional MPI counter window
+!> \param chunk maximum number of jobs in a thread claim
+!> \param distributed whether the queue spans MPI ranks
+!> \param n_threads number of threads per rank, used to batch the MPI claims
 !> \param njobs total candidate block jobs
 !> \param first first job index
 !> \param last exclusive end index, equal to first on exhaustion
 ! **************************************************************************************************
-   SUBROUTINE hfx_claim_work_range(window, chunk, njobs, first, last)
-      TYPE(mp_win_type), INTENT(IN)                      :: window
-      INTEGER(int_8), INTENT(IN)                         :: chunk, njobs
+   SUBROUTINE hfx_claim_work_range(queue, chunk, distributed, n_threads, njobs, first, last)
+      TYPE(hfx_work_queue_type), INTENT(INOUT)           :: queue
+      INTEGER(int_8), INTENT(IN)                         :: chunk
+      LOGICAL, INTENT(IN)                                :: distributed
+      INTEGER, INTENT(IN)                                :: n_threads
+      INTEGER(int_8), INTENT(IN)                         :: njobs
       INTEGER(int_8), INTENT(OUT)                        :: first, last
 
-      CALL window%fetch_add(chunk, first, 0, 0)
-      first = MIN(first, njobs)
-      last = MIN(first + chunk, njobs)
+      IF (distributed) THEN
+         CALL claim_eri_work_range(queue%jobs, chunk, njobs, first, last, queue%window, 0, n_threads)
+      ELSE
+         CALL claim_eri_work_range(queue%jobs, chunk, njobs, first, last)
+      END IF
    END SUBROUTINE hfx_claim_work_range
 
 ! **************************************************************************************************
