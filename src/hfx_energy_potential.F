@@ -48,14 +48,10 @@ MODULE hfx_energy_potential
                                               hfx_get_single_cache_element,&
                                               hfx_reset_cache_and_container
    USE hfx_contract_block,              ONLY: contract_block
-   USE hfx_load_balance_methods,        ONLY: build_hfx_block_pairs,&
-                                              collect_load_balance_info,&
-                                              hfx_can_use_shared_queue,&
-                                              hfx_claim_work_range,&
-                                              hfx_decode_work_block,&
-                                              hfx_init_queue_blocks,&
-                                              hfx_load_balance,&
-                                              hfx_update_load_balance
+   USE hfx_load_balance_methods,        ONLY: &
+        build_hfx_block_pairs, collect_load_balance_info, hfx_can_use_shared_queue, &
+        hfx_claim_work_range, hfx_decode_work_block, hfx_init_queue_blocks, hfx_load_balance, &
+        hfx_update_load_balance, hfx_work_queue_type
    USE hfx_pair_list_methods,           ONLY: build_atomic_pair_list,&
                                               build_pair_list
    USE hfx_screening_methods,           ONLY: calc_pair_dist_radii,&
@@ -93,8 +89,7 @@ MODULE hfx_energy_potential
                                               m_memory,&
                                               m_walltime
    USE mathconstants,                   ONLY: fac
-   USE message_passing,                 ONLY: mp_para_env_type,&
-                                              mp_win_type
+   USE message_passing,                 ONLY: mp_para_env_type
    USE offload_api,                     ONLY: offload_activate_chosen_device,&
                                               offload_get_chosen_device,&
                                               offload_set_chosen_device
@@ -253,8 +248,8 @@ CONTAINS
       TYPE(hfx_screening_type)                           :: screening_parameter
       TYPE(hfx_task_list_type), DIMENSION(:), POINTER    :: shm_task_list, tmp_task_list
       TYPE(hfx_type), POINTER                            :: actual_x_data, shm_master_x_data
+      TYPE(hfx_work_queue_type)                          :: work_queue
       TYPE(kpoint_type), POINTER                         :: kpoints
-      TYPE(mp_win_type)                                  :: work_window
       TYPE(pair_list_type)                               :: list_ij, list_kl
       TYPE(pair_set_list_type), ALLOCATABLE, &
          DIMENSION(:)                                    :: set_list_ij, set_list_kl
@@ -315,6 +310,31 @@ CONTAINS
 
       n_threads = 1
 !$    n_threads = omp_get_max_threads()
+
+      SELECT CASE (x_data(irep, 1)%general_parameter%hfx_library)
+      CASE (hfx_library_is_libint)
+         use_libint = .TRUE.
+         use_libGint = .FALSE.
+      CASE (hfx_library_is_libGint)
+         use_libint = .FALSE.
+         use_libGint = .TRUE.
+      CASE (hfx_library_is_both)
+         use_libint = .TRUE.
+         use_libGint = .TRUE.
+      END SELECT
+
+      use_work_queue = .FALSE.
+      IF (use_libint .AND. .NOT. use_libGint .AND. .NOT. x_data(irep, 1)%memory_parameter%do_disk_storage) THEN
+         IF (my_geo_change) THEN
+            use_work_queue = hfx_can_use_shared_queue(para_env, n_threads)
+         ELSE IF (x_data(irep, 1)%memory_parameter%do_all_on_the_fly) THEN
+            use_work_queue = ALLOCATED(x_data(irep, 1)%energy_work_pairs)
+            IF (.NOT. use_work_queue) use_work_queue = hfx_can_use_shared_queue(para_env, n_threads)
+         ELSE
+            use_work_queue = ALLOCATED(x_data(irep, 1)%energy_work_ranges)
+         END IF
+      END IF
+      refill_work_queue = use_work_queue .AND. (my_geo_change .OR. x_data(irep, 1)%memory_parameter%do_all_on_the_fly)
 
       ! This initialization is needed to prevent a segmentation fault. The correct assigment is done below
       my_nspins = 0
@@ -387,7 +407,7 @@ CONTAINS
 !$OMP                                  cp2k_was_compiled_with_cuda_offload, &
 !$OMP                                  cp2k_was_compiled_with_libint, &
 !$OMP                                  cp2k_was_compiled_with_libGint, &
-!$OMP                                  my_nspins) &
+!$OMP                                  my_nspins,use_work_queue,refill_work_queue,work_queue,nblock_jobs) &
 !$OMP PRIVATE(ln_10,i_thread,actual_x_data,do_periodic,screening_parameter,potential_parameter,&
 !$OMP         general_parameter,load_balance_parameter,memory_parameter,cache_size,bits_max_val,&
 !$OMP         basis_parameter,basis_info,treat_lsd_in_core,ncpu,n_processes,neris_total,neris_incore,&
@@ -400,7 +420,7 @@ CONTAINS
 !$OMP         nimages,ks_fully_occ,subtr_size_mb,use_disk_storage,counter,do_disk_storage,&
 !$OMP         maxval_container_disk,maxval_cache_disk,integral_containers_disk,integral_caches_disk,eps_schwarz,&
 !$OMP         log10_eps_schwarz,eps_storage,hf_fraction,buffer_overflow,logger,last_sgf_global,handle_getp,&
-!$OMP         block_chunk,block_limit,block_stop,next_block,nblock_jobs,refill_work_queue,use_work_queue,work_range,work_window,&
+!$OMP         block_chunk,block_limit,block_stop,next_block,work_range,&
 !$OMP         fac,handle_load,do_dynamic_load_balancing,my_bin_size,maxval_container,integral_containers,maxval_cache,&
 !$OMP         integral_caches,tmp_task_list,tmp_task_list_cost,tmp_index,handle_main,coeffs_kind_max0,set_list_ij,&
 !$OMP         set_list_kl,iatom_start,iatom_end,jatom_start,jatom_end,nblocks,bins_left,do_it,distribution_energy,&
@@ -472,20 +492,6 @@ CONTAINS
       nprim_ints = 0_int_8
       neris_tmp = 0_int_8
       max_val_memory = 1_int_8
-
-      ! Set the integral engine
-      IF (general_parameter%hfx_library == hfx_library_is_libint) THEN
-         use_libint = .TRUE.
-         use_libGint = .FALSE.
-      END IF
-      IF (general_parameter%hfx_library == hfx_library_is_libGint) THEN
-         use_libint = .FALSE.
-         use_libGint = .TRUE.
-      END IF
-      IF (general_parameter%hfx_library == hfx_library_is_both) THEN
-         use_libint = .TRUE.
-         use_libGint = .TRUE.
-      END IF
 
       max_am = basis_info%max_am
 
@@ -688,17 +694,6 @@ CONTAINS
          IF (ALLOCATED(actual_x_data%energy_work_ranges)) DEALLOCATE (actual_x_data%energy_work_ranges)
          actual_x_data%n_energy_work_ranges = 0
       END IF
-      use_work_queue = .FALSE.
-      IF (use_libint .AND. .NOT. use_libGint .AND. .NOT. do_disk_storage .AND. n_threads == 1) THEN
-         IF (ALLOCATED(actual_x_data%energy_work_ranges)) THEN
-            use_work_queue = .TRUE.
-         ELSE IF (memory_parameter%do_all_on_the_fly .AND. ALLOCATED(actual_x_data%energy_work_pairs)) THEN
-            use_work_queue = .TRUE.
-         ELSE IF (my_geo_change .OR. memory_parameter%do_all_on_the_fly) THEN
-            use_work_queue = hfx_can_use_shared_queue(para_env, n_threads)
-         END IF
-      END IF
-      refill_work_queue = use_work_queue .AND. (my_geo_change .OR. memory_parameter%do_all_on_the_fly)
       IF (do_disk_storage) THEN
          maxval_container_disk => actual_x_data%store_ints%maxval_container_disk
          maxval_cache_disk => actual_x_data%store_ints%maxval_cache_disk
@@ -892,8 +887,11 @@ CONTAINS
 !$OMP END MASTER
 !$OMP BARRIER
       IF (use_work_queue) THEN
-         CALL hfx_init_queue_blocks(actual_x_data, natom)
-         ! Keep one timing bin for this rank. A later switch to binning requires a fresh distribution.
+!$OMP MASTER
+         CALL hfx_init_queue_blocks(x_data(irep, :), natom)
+!$OMP END MASTER
+!$OMP BARRIER
+         ! Each thread owns one cache stream and its timing bin.
          IF (SIZE(actual_x_data%distribution_energy) /= 1) THEN
             DEALLOCATE (actual_x_data%distribution_energy)
             ALLOCATE (actual_x_data%distribution_energy(1))
@@ -988,7 +986,7 @@ CONTAINS
 
       do_dynamic_load_balancing = .TRUE.
 
-      IF (n_threads == 1 .OR. do_disk_storage) do_dynamic_load_balancing = .FALSE.
+      IF (n_threads == 1 .OR. do_disk_storage .OR. use_work_queue) do_dynamic_load_balancing = .FALSE.
 
       IF (do_dynamic_load_balancing) THEN
          my_bin_size = SIZE(actual_x_data%distribution_energy)
@@ -1153,19 +1151,24 @@ CONTAINS
       my_bin_size = SIZE(actual_x_data%distribution_energy)
       nblocks = load_balance_parameter%nblocks
       IF (use_work_queue) THEN
-         IF (.NOT. ALLOCATED(actual_x_data%energy_work_pairs)) THEN
-            CALL build_hfx_block_pairs(actual_x_data%blocks, shm_atomic_pair_list, &
-                                       actual_x_data%energy_work_pairs, actual_x_data%n_energy_work_pairs)
+!$OMP MASTER
+         IF (.NOT. ALLOCATED(shm_master_x_data%energy_work_pairs)) THEN
+            CALL build_hfx_block_pairs(shm_master_x_data%blocks, shm_atomic_pair_list, &
+                                       shm_master_x_data%energy_work_pairs, shm_master_x_data%n_energy_work_pairs)
          END IF
-         nblock_jobs = INT(actual_x_data%n_energy_work_pairs, int_8)**2
+         nblock_jobs = INT(shm_master_x_data%n_energy_work_pairs, int_8)**2
+         IF (refill_work_queue .AND. ncpu > 1) THEN
+            CALL work_queue%window%create_shared_counters(para_env, MERGE(1, 0, para_env%mepos == 0))
+         END IF
+!$OMP END MASTER
+!$OMP BARRIER
          IF (refill_work_queue) THEN
-            block_chunk = MAX(1_int_8, MIN(8_int_8, nblock_jobs/(8*ncpu)))
+            block_chunk = MAX(1_int_8, MIN(8_int_8, nblock_jobs/(8*n_processes)))
             IF (.NOT. memory_parameter%do_all_on_the_fly) THEN
                ! Keep the number of recorded claims proportional to the number of block pairs.
-               block_chunk = MAX(block_chunk, (INT(actual_x_data%n_energy_work_pairs, int_8) + 15)/16)
+               block_chunk = MAX(block_chunk, (INT(shm_master_x_data%n_energy_work_pairs, int_8) + 15)/16)
                ALLOCATE (actual_x_data%energy_work_ranges(2, 0))
             END IF
-            CALL work_window%create_shared_counters(para_env, MERGE(1, 0, para_env%mepos == 0))
          END IF
       END IF
 
@@ -1237,7 +1240,8 @@ CONTAINS
             IF (use_work_queue) THEN
                IF (next_block == block_stop) THEN
                   IF (refill_work_queue) THEN
-                     CALL hfx_claim_work_range(work_window, block_chunk, nblock_jobs, next_block, block_stop)
+                     CALL hfx_claim_work_range(work_queue, block_chunk, ncpu > 1, n_threads, &
+                                               nblock_jobs, next_block, block_stop)
                      IF (next_block == block_stop) EXIT atomic_blocks
                      IF (ALLOCATED(actual_x_data%energy_work_ranges)) THEN
                         CALL append_energy_work_range(actual_x_data%energy_work_ranges, actual_x_data%n_energy_work_ranges, &
@@ -1250,7 +1254,7 @@ CONTAINS
                      block_stop = actual_x_data%energy_work_ranges(2, work_range)
                   END IF
                END IF
-               CALL hfx_decode_work_block(actual_x_data%energy_work_pairs, actual_x_data%n_energy_work_pairs, next_block, &
+               CALL hfx_decode_work_block(shm_master_x_data%energy_work_pairs, shm_master_x_data%n_energy_work_pairs, next_block, &
                                           iatom_block, jatom_block, katom_block, latom_block)
                next_block = next_block + 1
             ELSE
@@ -1853,9 +1857,12 @@ CONTAINS
          CALL timestop(handle_bin)
 !$OMP END MASTER
       END DO !bin
-      IF (refill_work_queue) THEN
-         CALL work_window%unlock_all()
-         CALL work_window%free()
+      IF (refill_work_queue .AND. ncpu > 1) THEN
+!$OMP BARRIER
+!$OMP MASTER
+         CALL work_queue%window%unlock_all()
+         CALL work_queue%window%free()
+!$OMP END MASTER
       END IF
 
       !!!
