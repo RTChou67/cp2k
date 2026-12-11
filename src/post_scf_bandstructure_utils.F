@@ -128,6 +128,7 @@ MODULE post_scf_bandstructure_utils
    USE qs_ks_types,                     ONLY: qs_ks_env_type
    USE qs_matrix_pools,                 ONLY: mpools_get
    USE qs_mo_types,                     ONLY: get_mo_set,&
+                                              mo_set_spec,&
                                               mo_set_type
    USE qs_neighbor_list_types,          ONLY: neighbor_list_set_p_type
    USE rpa_gw_im_time_util,             ONLY: compute_weight_re_im,&
@@ -987,7 +988,7 @@ CONTAINS
       NULLIFY (kpoints)
       CALL calculate_kpoints_for_bs(kpoints, "GENERAL", group_size_ext=0, kpgeneral=bs_env%kpoints_DOS%xkp)
       CALL kpoint_env_initialize(kpoints, para_env, blacs_env)
-      CALL kpoint_initialize_mos(kpoints, mos)
+      CALL kpoint_initialize_mos(kpoints, mo_set_spec(mos))
       CALL kpoint_init_cell_index(kpoints, sab_kp, para_env, dft_control%nimages)
 
       CALL mpools_get(kpoints%mpools, ao_ao_fm_pool=ao_ao_fm_pool)

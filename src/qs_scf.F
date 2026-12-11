@@ -189,14 +189,9 @@ MODULE qs_scf
                                               make_basis_sm,&
                                               make_mo_set_canonical
    USE qs_mo_occupation,                ONLY: set_mo_occupation
-   USE qs_mo_types,                     ONLY: allocate_mo_set,&
-                                              deallocate_mo_set,&
-                                              duplicate_mo_set,&
-                                              get_mo_set,&
-                                              init_mo_set,&
-                                              mo_set_restrict,&
-                                              mo_set_type,&
-                                              reassign_allocated_mos
+   USE qs_mo_types,                     ONLY: &
+        allocate_mo_set, deallocate_mo_set, duplicate_mo_set, get_mo_set, init_mo_set, &
+        mo_set_restrict, mo_set_spec, mo_set_type, reassign_allocated_mos
    USE qs_ot,                           ONLY: qs_ot_complex_multiply,&
                                               qs_ot_new_preconditioner
    USE qs_ot_kp,                        ONLY: qs_ot_get_orbitals_local_batch,&
@@ -1294,7 +1289,7 @@ CONTAINS
          CALL cp_fm_release(kp%wmat)
       END DO
       CALL mpools_release(kpoints%mpools)
-      CALL kpoint_initialize_mos(kpoints, mos)
+      CALL kpoint_initialize_mos(kpoints, mo_set_spec(mos))
       CALL kpoint_initialize_mo_set(kpoints)
 
       diag_step = .FALSE.

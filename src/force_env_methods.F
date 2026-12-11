@@ -167,7 +167,8 @@ MODULE force_env_methods
                                               qs_environment_type,&
                                               set_qs_env
    USE qs_force,                        ONLY: qs_calc_energy_force
-   USE qs_mo_types,                     ONLY: mo_set_type
+   USE qs_mo_types,                     ONLY: mo_set_spec,&
+                                              mo_set_type
    USE qs_rho_types,                    ONLY: qs_rho_get,&
                                               qs_rho_type
    USE qs_wf_history_types,             ONLY: qs_wf_history_type,&
@@ -651,7 +652,7 @@ CONTAINS
       CALL kpoint_reset_initialization(kpoints)
       CALL kpoint_initialize(kpoints, particle_set, cell)
       CALL kpoint_env_initialize(kpoints, para_env, blacs_env)
-      CALL kpoint_initialize_mos(kpoints, mos)
+      CALL kpoint_initialize_mos(kpoints, mo_set_spec(mos))
       CALL wfi_clear(wf_history)
       CALL qs_basis_rotation(force_env%qs_env, kpoints)
 

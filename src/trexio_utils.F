@@ -66,6 +66,7 @@ MODULE trexio_utils
                              kpoint_initialize_mos
    USE kpoint_types, ONLY: kpoint_env_type, &
                            get_kpoint_info, get_kpoint_env, kpoint_create, kpoint_release
+   USE qs_mo_types, ONLY: mo_set_spec
    USE qs_neighbor_list_types, ONLY: neighbor_list_set_p_type
    USE qs_scf_diagonalization, ONLY: do_general_diag_kp
    USE qs_scf_types, ONLY: qs_scf_env_type
@@ -1278,7 +1279,7 @@ CONTAINS
       END SELECT
 
       CALL kpoint_env_initialize(kpoints_out, para_env, blacs_env)
-      CALL kpoint_initialize_mos(kpoints_out, mos)
+      CALL kpoint_initialize_mos(kpoints_out, mo_set_spec(mos))
       CALL kpoint_initialize_mo_set(kpoints_out)
       CALL kpoint_init_cell_index(kpoints_out, sab_nl, para_env, dft_control%nimages)
 

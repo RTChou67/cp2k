@@ -182,6 +182,7 @@ MODULE qs_environment
                                               set_ks_env
    USE qs_local_rho_types,              ONLY: local_rho_type
    USE qs_mo_types,                     ONLY: allocate_mo_set,&
+                                              mo_set_spec,&
                                               mo_set_type
    USE qs_rho0_ggrid,                   ONLY: rho0_s_grid_create
    USE qs_rho0_methods,                 ONLY: init_rho0
@@ -658,7 +659,7 @@ CONTAINS
             CPABORT("DFT%KPOINTS are not implemented with QS/LS_SCF; use a real-space supercell instead.")
          END IF
          CALL kpoint_env_initialize(kpoints, para_env, blacs_env)
-         CALL kpoint_initialize_mos(kpoints, qs_env%mos)
+         CALL kpoint_initialize_mos(kpoints, mo_set_spec(qs_env%mos))
          CALL get_qs_env(qs_env=qs_env, wf_history=wf_history)
          CALL wfi_create_for_kp(wf_history)
       END IF

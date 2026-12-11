@@ -50,6 +50,12 @@ MODULE qs_mo_types
 
    CHARACTER(LEN=*), PARAMETER, PRIVATE :: moduleN = 'qs_mo_types'
 
+   ! Dimensions and occupation inputs used to initialize one spin channel.
+   TYPE, PUBLIC :: mo_set_spec_type
+      INTEGER :: nao, nmo, nelectron
+      REAL(dp) :: n_el_f, maxocc, flexible_electron_count
+   END TYPE mo_set_spec_type
+
    TYPE mo_set_type
       ! The actual MO coefficients as a matrix
       TYPE(cp_fm_type), POINTER                          :: mo_coeff => NULL()
@@ -95,10 +101,25 @@ MODULE qs_mo_types
              has_uniform_occupation, &
              init_mo_set, &
              mo_set_restrict, &
+             mo_set_spec, &
              reassign_allocated_mos, &
              set_mo_set
 
 CONTAINS
+
+! **************************************************************************************************
+!> \brief Extract the inputs for initializing an MO set with the same dimensions and electron count.
+!> \param mo_set Source MO set.
+!> \return Initialization data for one spin channel.
+! **************************************************************************************************
+   ELEMENTAL FUNCTION mo_set_spec(mo_set) RESULT(spec)
+      TYPE(mo_set_type), INTENT(IN)                      :: mo_set
+      TYPE(mo_set_spec_type)                             :: spec
+
+      spec = mo_set_spec_type(nao=mo_set%nao, nmo=mo_set%nmo, nelectron=mo_set%nelectron, &
+                              n_el_f=mo_set%n_el_f, maxocc=mo_set%maxocc, &
+                              flexible_electron_count=mo_set%flexible_electron_count)
+   END FUNCTION mo_set_spec
 
 ! **************************************************************************************************
 !> \brief reassign an already allocated mo_set

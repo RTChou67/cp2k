@@ -56,7 +56,8 @@ MODULE qs_band_structure
                                               qs_env_release,&
                                               qs_environment_type
    USE qs_gamma2kp,                     ONLY: create_kp_from_gamma
-   USE qs_mo_types,                     ONLY: get_mo_set
+   USE qs_mo_types,                     ONLY: get_mo_set,&
+                                              mo_set_spec
    USE qs_neighbor_list_types,          ONLY: neighbor_list_set_p_type
    USE qs_scf_diagonalization,          ONLY: diag_kp_smat,&
                                               do_general_diag_kp
@@ -695,7 +696,7 @@ CONTAINS
       CALL get_qs_env(qs_env=qs_env, para_env=para_env, blacs_env=blacs_env)
       CALL kpoint_env_initialize(kpoint, para_env, blacs_env)
 
-      CALL kpoint_initialize_mos(kpoint, qs_env%mos, nadd, alloc_dm=alloc_dm)
+      CALL kpoint_initialize_mos(kpoint, mo_set_spec(qs_env%mos), nadd, alloc_dm=alloc_dm)
       CALL kpoint_initialize_mo_set(kpoint)
 
       CALL get_qs_env(qs_env, sab_kp=sab_nl, dft_control=dft_control)

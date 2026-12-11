@@ -72,6 +72,7 @@ MODULE casino_utils
                                               get_qs_kind_set,&
                                               qs_kind_type
    USE qs_mo_types,                     ONLY: get_mo_set,&
+                                              mo_set_spec,&
                                               mo_set_type
    USE qs_neighbor_list_types,          ONLY: neighbor_list_set_p_type
    USE qs_scf_diagonalization,          ONLY: do_general_diag_kp
@@ -830,7 +831,7 @@ CONTAINS
       END SELECT
 
       CALL kpoint_env_initialize(kpoints_out, para_env, blacs_env)
-      CALL kpoint_initialize_mos(kpoints_out, mos)
+      CALL kpoint_initialize_mos(kpoints_out, mo_set_spec(mos))
       CALL kpoint_initialize_mo_set(kpoints_out)
       CALL kpoint_init_cell_index(kpoints_out, sab_nl, para_env, dft_control%nimages)
 

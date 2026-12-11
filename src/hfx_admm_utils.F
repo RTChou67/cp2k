@@ -116,6 +116,7 @@ MODULE hfx_admm_utils
    USE qs_mo_types,                     ONLY: allocate_mo_set,&
                                               get_mo_set,&
                                               init_mo_set,&
+                                              mo_set_spec,&
                                               mo_set_type
    USE qs_neighbor_list_types,          ONLY: neighbor_list_set_p_type,&
                                               release_neighbor_list_sets
@@ -336,7 +337,7 @@ CONTAINS
          ! Rebuilding the k-point mesh releases its auxiliary state and matrix pools.
          rebuild_kpoint_admm = .NOT. ASSOCIATED(kpoints%mpools_aux_fit)
          IF (rebuild_kpoint_admm) THEN
-            CALL kpoint_initialize_mos(kpoints, admm_env%mos_aux_fit, for_aux_fit=.TRUE.)
+            CALL kpoint_initialize_mos(kpoints, mo_set_spec(admm_env%mos_aux_fit), for_aux_fit=.TRUE.)
             CALL kpoint_initialize_mo_set(kpoints, for_aux_fit=.TRUE.)
          END IF
          IF (rebuild_kpoint_admm .OR. s_mstruct_changed) CALL kpoint_calc_admm_matrices(qs_env, calc_forces)

@@ -119,6 +119,7 @@ MODULE soc_total_energy
    USE qs_kpp1_env_types,               ONLY: kpp1_release,&
                                               qs_kpp1_env_type
    USE qs_mo_types,                     ONLY: get_mo_set,&
+                                              mo_set_spec,&
                                               mo_set_type
    USE qs_neighbor_list_types,          ONLY: neighbor_list_set_p_type
    USE qs_scf_types,                    ONLY: general_diag_method_nr,&
@@ -682,7 +683,7 @@ CONTAINS
          kpoints%xkp(:, 1) = 0.0_dp
          kpoints%wkp(1) = 1.0_dp
          CALL kpoint_env_initialize(kpoints, para_env, blacs_env)
-         CALL kpoint_initialize_mos(kpoints, mos, added_mos=n_ao)
+         CALL kpoint_initialize_mos(kpoints, mo_set_spec(mos), added_mos=n_ao)
          CALL kpoint_initialize_mo_set(kpoints)
          kp => kpoints%kp_env(1)
 

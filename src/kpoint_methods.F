@@ -113,6 +113,7 @@ MODULE kpoint_methods
    USE qs_mo_types,                     ONLY: allocate_mo_set,&
                                               get_mo_set,&
                                               init_mo_set,&
+                                              mo_set_spec_type,&
                                               mo_set_type
    USE qs_neighbor_list_types,          ONLY: get_iterator_info,&
                                               get_neighbor_list_set_p,&
@@ -791,15 +792,15 @@ CONTAINS
 ! **************************************************************************************************
 !> \brief Initialize a set of MOs and density matrix for each kpoint (kpoint group)
 !> \param kpoint  Kpoint environment
-!> \param mos     Reference dimensions and electron counts for each spin
+!> \param spec    Dimensions and occupation inputs for each spin
 !> \param added_mos ...
 !> \param for_aux_fit ...
 !> \param alloc_dm Allocate local density matrices, including W(k) for the orbital basis (default .TRUE.)
 ! **************************************************************************************************
-   SUBROUTINE kpoint_initialize_mos(kpoint, mos, added_mos, for_aux_fit, alloc_dm)
+   SUBROUTINE kpoint_initialize_mos(kpoint, spec, added_mos, for_aux_fit, alloc_dm)
 
       TYPE(kpoint_type), POINTER                         :: kpoint
-      TYPE(mo_set_type), DIMENSION(:), INTENT(IN)        :: mos
+      TYPE(mo_set_spec_type), INTENT(IN)                 :: spec(:)
       INTEGER, INTENT(IN), OPTIONAL                      :: added_mos
       LOGICAL, OPTIONAL                                  :: for_aux_fit
       LOGICAL, INTENT(IN), OPTIONAL                      :: alloc_dm
@@ -807,14 +808,14 @@ CONTAINS
       CHARACTER(LEN=*), PARAMETER :: routineN = 'kpoint_initialize_mos'
 
       INTEGER                                            :: handle, ic, ik, is, nadd, nao, nc, &
-                                                            nelectron, nkp_loc, nmo, nspin
+                                                            nkp_loc, nspin
       LOGICAL                                            :: aux_fit, my_alloc_dm
-      REAL(KIND=dp)                                      :: flexible_electron_count, maxocc, n_el_f
       TYPE(cp_blacs_env_type), POINTER                   :: blacs_env
       TYPE(cp_fm_pool_type), POINTER                     :: ao_ao_fm_pool
       TYPE(cp_fm_struct_type), POINTER                   :: matrix_struct
       TYPE(cp_fm_type), POINTER                          :: pmat(:, :)
       TYPE(kpoint_env_type), POINTER                     :: kp
+      INTEGER                                            :: nmo(SIZE(spec))
       TYPE(mo_set_type), POINTER                         :: local_mos(:)
       TYPE(qs_matrix_pools_type), POINTER                :: mpools
 
@@ -845,10 +846,16 @@ CONTAINS
       ELSE
          nc = 2
       END IF
-      nspin = SIZE(mos, 1)
+      nspin = SIZE(spec)
       nkp_loc = SIZE(kpoint%kp_env)
       CPASSERT(nkp_loc == kpoint%kp_range(2) - kpoint%kp_range(1) + 1)
       IF (nkp_loc > 0) THEN
+         CPASSERT(nspin > 0)
+         nao = spec(1)%nao
+         CPASSERT(ALL(spec%nao == nao))
+         nmo(:) = spec%nmo
+         ! The auxiliary basis keeps the number of orbitals of the primary basis.
+         IF (.NOT. aux_fit) nmo(:) = MIN(nao, nmo + nadd)
          ! Allocate one MO set per spin; its coefficient matrix owns the scalar type.
          DO ik = 1, nkp_loc
             kp => kpoint%kp_env(ik)
@@ -863,12 +870,8 @@ CONTAINS
                kp%mos_prefilled = .FALSE.
             END IF
             DO is = 1, nspin
-               CALL get_mo_set(mos(is), nao=nao, nmo=nmo, nelectron=nelectron, &
-                               n_el_f=n_el_f, maxocc=maxocc, flexible_electron_count=flexible_electron_count)
-               ! aux ADMM basis keeps the orbital nmo; do not cap at aux nao
-               IF (.NOT. aux_fit) nmo = MIN(nao, nmo + nadd)
-               CALL allocate_mo_set(local_mos(is), nao, nmo, nelectron, n_el_f, maxocc, &
-                                    flexible_electron_count)
+               CALL allocate_mo_set(local_mos(is), nao, nmo(is), spec(is)%nelectron, spec(is)%n_el_f, &
+                                    spec(is)%maxocc, spec(is)%flexible_electron_count)
             END DO
          END DO
 
@@ -884,10 +887,9 @@ CONTAINS
             kpoint%blacs_env => blacs_env
          END IF
 
-         ! All local k-points have the same dimensions when initialized.
          NULLIFY (mpools)
          CALL mpools_create(mpools=mpools)
-         CALL mpools_rebuild_fm_pools(mpools=mpools, nao=local_mos(1)%nao, nmo=local_mos%nmo, &
+         CALL mpools_rebuild_fm_pools(mpools=mpools, nao=nao, nmo=nmo, &
                                       blacs_env=blacs_env, para_env=kpoint%para_env_kp)
 
          IF (aux_fit) THEN

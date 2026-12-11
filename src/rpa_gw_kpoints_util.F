@@ -74,7 +74,8 @@ MODULE rpa_gw_kpoints_util
    USE qs_band_structure,               ONLY: calculate_kpoints_for_bs
    USE qs_environment_types,            ONLY: get_qs_env,&
                                               qs_environment_type
-   USE qs_mo_types,                     ONLY: get_mo_set
+   USE qs_mo_types,                     ONLY: get_mo_set,&
+                                              mo_set_spec
    USE qs_scf_types,                    ONLY: qs_scf_env_type
    USE rpa_gw_im_time_util,             ONLY: compute_weight_re_im,&
                                               get_atom_index_from_basis_function_index
@@ -1273,7 +1274,7 @@ CONTAINS
 
       ! calculate all MOs that are accessible in the given
       ! Gaussian AO basis, therefore nadd=1E10
-      CALL kpoint_initialize_mos(kpoints, qs_env%mos, 2000000000)
+      CALL kpoint_initialize_mos(kpoints, mo_set_spec(qs_env%mos), 2000000000)
       CALL kpoint_initialize_mo_set(kpoints)
 
       CALL get_cell(cell=cell, periodic=periodic)

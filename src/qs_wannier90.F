@@ -80,6 +80,7 @@ MODULE qs_wannier90
    USE qs_kind_types,                   ONLY: get_qs_kind,&
                                               qs_kind_type
    USE qs_mo_types,                     ONLY: get_mo_set,&
+                                              mo_set_spec,&
                                               mo_set_type
    USE qs_moments,                      ONLY: build_berry_kpoint_matrix
    USE qs_neighbor_list_types,          ONLY: get_iterator_info,&
@@ -899,7 +900,7 @@ CONTAINS
       ! Keep the original band selection, but use the converted MO sizes for its workspace.
       CALL get_qs_env(qs_env=qs_env_kp, para_env=para_env, blacs_env=blacs_env, mos=mos)
       CALL kpoint_env_initialize(kpoint, para_env, blacs_env)
-      CALL kpoint_initialize_mos(kpoint, mos, nadd)
+      CALL kpoint_initialize_mos(kpoint, mo_set_spec(mos), nadd)
       CALL kpoint_initialize_mo_set(kpoint)
       !
       CALL get_qs_env(qs_env=qs_env_kp, sab_orb=sab_nl, dft_control=dft_control)
