@@ -106,8 +106,7 @@ MODULE kpoint_methods
                                               mp_para_env_type
    USE parallel_gemm_api,               ONLY: parallel_gemm
    USE particle_types,                  ONLY: particle_type
-   USE qs_matrix_pools,                 ONLY: mpools_create,&
-                                              mpools_get,&
+   USE qs_matrix_pools,                 ONLY: mpools_get,&
                                               mpools_rebuild_fm_pools,&
                                               qs_matrix_pools_type
    USE qs_mo_types,                     ONLY: allocate_mo_set,&
@@ -776,6 +775,10 @@ CONTAINS
       END IF
 
       nkp_loc = kpoint%kp_range(2) - kpoint%kp_range(1) + 1
+      ! Inter-group collectives rely on equivalent matrix layouts across groups.
+      IF (nkp_loc > 0 .AND. .NOT. ASSOCIATED(kpoint%blacs_env)) THEN
+         CALL cp_blacs_env_create(blacs_env=kpoint%blacs_env, para_env=kpoint%para_env_kp)
+      END IF
       ALLOCATE (kpoint%kp_env(nkp_loc))
       DO ik = 1, nkp_loc
          ikk = kpoint%kp_range(1) + ik - 1
@@ -810,7 +813,6 @@ CONTAINS
       INTEGER                                            :: handle, ic, ik, is, nadd, nao, nc, &
                                                             nkp_loc, nspin
       LOGICAL                                            :: aux_fit, my_alloc_dm
-      TYPE(cp_blacs_env_type), POINTER                   :: blacs_env
       TYPE(cp_fm_pool_type), POINTER                     :: ao_ao_fm_pool
       TYPE(cp_fm_struct_type), POINTER                   :: matrix_struct
       TYPE(cp_fm_type), POINTER                          :: pmat(:, :)
@@ -875,22 +877,9 @@ CONTAINS
             END DO
          END DO
 
-         ! generate the blacs environment for the kpoint group
-         ! we generate a blacs env for each kpoint group in parallel
-         ! we assume here that the group para_env_inter_kp will connect
-         ! equivalent parts of fm matrices, i.e. no reshuffeling of processors
-         NULLIFY (blacs_env)
-         IF (ASSOCIATED(kpoint%blacs_env)) THEN
-            blacs_env => kpoint%blacs_env
-         ELSE
-            CALL cp_blacs_env_create(blacs_env=blacs_env, para_env=kpoint%para_env_kp)
-            kpoint%blacs_env => blacs_env
-         END IF
-
          NULLIFY (mpools)
-         CALL mpools_create(mpools=mpools)
          CALL mpools_rebuild_fm_pools(mpools=mpools, nao=nao, nmo=nmo, &
-                                      blacs_env=blacs_env, para_env=kpoint%para_env_kp)
+                                      blacs_env=kpoint%blacs_env, para_env=kpoint%para_env_kp)
 
          IF (aux_fit) THEN
             kpoint%mpools_aux_fit => mpools

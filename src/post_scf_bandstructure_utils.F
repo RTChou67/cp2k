@@ -83,7 +83,6 @@ MODULE post_scf_bandstructure_utils
    USE kpoint_k_r_trafo_simple,         ONLY: fm_gamma_to_kp
    USE kpoint_methods,                  ONLY: kpoint_env_initialize,&
                                               kpoint_init_cell_index,&
-                                              kpoint_initialize_mos,&
                                               rskp_transform
    USE kpoint_types,                    ONLY: get_kpoint_info,&
                                               kpoint_create,&
@@ -126,9 +125,9 @@ MODULE post_scf_bandstructure_utils
                                               kpoint_slot_ks,&
                                               kpoint_slot_s
    USE qs_ks_types,                     ONLY: qs_ks_env_type
-   USE qs_matrix_pools,                 ONLY: mpools_get
+   USE qs_matrix_pools,                 ONLY: mpools_get,&
+                                              mpools_rebuild_fm_pools
    USE qs_mo_types,                     ONLY: get_mo_set,&
-                                              mo_set_spec,&
                                               mo_set_type
    USE qs_neighbor_list_types,          ONLY: neighbor_list_set_p_type
    USE rpa_gw_im_time_util,             ONLY: compute_weight_re_im,&
@@ -977,20 +976,19 @@ CONTAINS
       TYPE(cp_blacs_env_type), POINTER                   :: blacs_env
       TYPE(cp_fm_pool_type), POINTER                     :: ao_ao_fm_pool
       TYPE(dft_control_type), POINTER                    :: dft_control
-      TYPE(mo_set_type), DIMENSION(:), POINTER           :: mos
       TYPE(mp_para_env_type), POINTER                    :: para_env
       TYPE(neighbor_list_set_p_type), DIMENSION(:), &
          POINTER                                         :: sab_kp
 
-      CALL get_qs_env(qs_env, para_env=para_env, blacs_env=blacs_env, mos=mos, &
-                      sab_kp=sab_kp, dft_control=dft_control)
+      CALL get_qs_env(qs_env, para_env=para_env, blacs_env=blacs_env, sab_kp=sab_kp, dft_control=dft_control)
 
       NULLIFY (kpoints)
       CALL calculate_kpoints_for_bs(kpoints, "GENERAL", group_size_ext=0, kpgeneral=bs_env%kpoints_DOS%xkp)
       CALL kpoint_env_initialize(kpoints, para_env, blacs_env)
-      CALL kpoint_initialize_mos(kpoints, mo_set_spec(mos))
       CALL kpoint_init_cell_index(kpoints, sab_kp, para_env, dft_control%nimages)
 
+      CALL mpools_rebuild_fm_pools(kpoints%mpools, nao=bs_env%n_ao, &
+                                   blacs_env=kpoints%blacs_env, para_env=kpoints%para_env_kp)
       CALL mpools_get(kpoints%mpools, ao_ao_fm_pool=ao_ao_fm_pool)
       CALL cp_cfm_create(cfm_kp_group, fm_pool_get_el_struct(ao_ao_fm_pool))
 

@@ -172,9 +172,9 @@ CONTAINS
 !> \brief rebuilds the pools of the (ao x mo, ao x ao , mo x mo) full matrixes
 !> \param mpools the environment where the pools should be rebuilt
 !> \param nao Number of AOs in the basis shared by the spin channels.
-!> \param nmo Number of MO columns per spin channel.
 !> \param blacs_env the blacs environment of the full matrixes
 !> \param para_env the parallel environment of the matrixes
+!> \param nmo Number of MO columns per spin channel. Omit to rebuild only the AO-by-AO pool.
 !> \param nmosub number of the orbitals for the creation
 !>        of the pools containing only a subset of mos (OPTIONAL)
 !> \par History
@@ -182,12 +182,12 @@ CONTAINS
 !>      04.2005 added pools for a subset of mos [MI]
 !> \author Fawzi Mohamed
 ! **************************************************************************************************
-   SUBROUTINE mpools_rebuild_fm_pools(mpools, nao, nmo, blacs_env, para_env, &
-                                      nmosub)
+   SUBROUTINE mpools_rebuild_fm_pools(mpools, nao, blacs_env, para_env, nmo, nmosub)
       TYPE(qs_matrix_pools_type), POINTER                :: mpools
-      INTEGER, INTENT(IN)                                :: nao, nmo(:)
+      INTEGER, INTENT(IN)                                :: nao
       TYPE(cp_blacs_env_type), POINTER                   :: blacs_env
       TYPE(mp_para_env_type), POINTER                    :: para_env
+      INTEGER, INTENT(IN), OPTIONAL                      :: nmo(:)
       INTEGER, DIMENSION(2), INTENT(IN), OPTIONAL        :: nmosub
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'mpools_rebuild_fm_pools'
@@ -200,18 +200,27 @@ CONTAINS
       CALL timeset(routineN, handle)
 
       NULLIFY (fmstruct, p_att)
-      prepare_subset = .FALSE.
-      IF (PRESENT(nmosub)) THEN
-         IF (nmosub(1) > 0) prepare_subset = .TRUE.
-      END IF
-
       IF (.NOT. ASSOCIATED(mpools)) THEN
          CALL mpools_create(mpools)
       END IF
+
+      CALL fm_pool_release(mpools%ao_ao_fm_pool)
+      CALL cp_fm_struct_create(fmstruct, nrow_global=nao, ncol_global=nao, para_env=para_env, context=blacs_env)
+      CALL fm_pool_create(mpools%ao_ao_fm_pool, fmstruct)
+      CALL cp_fm_struct_release(fmstruct)
+      IF (.NOT. PRESENT(nmo)) THEN
+         CALL timestop(handle)
+         RETURN
+      END IF
+
       nspins = SIZE(nmo)
       CPASSERT(nspins > 0)
       IF (ANY(nmo(:) > nmo(1))) THEN
          CPABORT("The spin channel with the most orbitals must be first.")
+      END IF
+      prepare_subset = .FALSE.
+      IF (PRESENT(nmosub)) THEN
+         IF (nmosub(1) > 0) prepare_subset = .TRUE.
       END IF
 
       IF (ASSOCIATED(mpools%ao_mo_fm_pools)) THEN
@@ -265,12 +274,6 @@ CONTAINS
          END IF
 
       END IF ! prepare_subset
-
-      ! aoao pools
-      CALL fm_pool_release(mpools%ao_ao_fm_pool)
-      CALL cp_fm_struct_create(fmstruct, nrow_global=nao, ncol_global=nao, para_env=para_env, context=blacs_env)
-      CALL fm_pool_create(mpools%ao_ao_fm_pool, fmstruct)
-      CALL cp_fm_struct_release(fmstruct)
 
       ! aomo pools
       should_rebuild = .FALSE.
