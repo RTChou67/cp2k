@@ -1212,7 +1212,8 @@ CONTAINS
          mos(ispin)%use_mo_coeff_b = old_mos(ispin)%use_mo_coeff_b
       END DO
 
-      CALL mpools_rebuild_fm_pools(qs_env%mpools, mos=mos, blacs_env=blacs_env, para_env=para_env)
+      CALL mpools_rebuild_fm_pools(qs_env%mpools, nao=mos(1)%nao, nmo=new_nmo(1:nspins), &
+                                   blacs_env=blacs_env, para_env=para_env)
       IF (keep_global_coeff) CALL mpools_get(qs_env%mpools, ao_mo_fm_pools=ao_mo_fm_pools)
 
       DO ispin = 1, nspins

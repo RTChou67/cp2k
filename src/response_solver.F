@@ -306,7 +306,7 @@ CONTAINS
             ! originally done in qs_env_setup, only when mos associated
             NULLIFY (blacs_env)
             CALL get_qs_env(qs_env, blacs_env=blacs_env)
-            CALL mpools_rebuild_fm_pools(qs_env%mpools, mos=mos, &
+            CALL mpools_rebuild_fm_pools(qs_env%mpools, nao=mos(1)%nao, nmo=mos%nmo, &
                                          blacs_env=blacs_env, para_env=para_env)
          END DO
       END IF

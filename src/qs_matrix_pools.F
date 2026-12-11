@@ -24,8 +24,6 @@ MODULE qs_matrix_pools
                                               cp_fm_struct_release,&
                                               cp_fm_struct_type
    USE message_passing,                 ONLY: mp_para_env_type
-   USE qs_mo_types,                     ONLY: get_mo_set,&
-                                              mo_set_type
 #include "./base/base_uses.f90"
 
    IMPLICIT NONE
@@ -173,8 +171,8 @@ CONTAINS
 ! **************************************************************************************************
 !> \brief rebuilds the pools of the (ao x mo, ao x ao , mo x mo) full matrixes
 !> \param mpools the environment where the pools should be rebuilt
-!> \param mos the molecular orbitals (qs_env%c), must contain up to
-!>        date nmo and nao
+!> \param nao Number of AOs in the basis shared by the spin channels.
+!> \param nmo Number of MO columns per spin channel.
 !> \param blacs_env the blacs environment of the full matrixes
 !> \param para_env the parallel environment of the matrixes
 !> \param nmosub number of the orbitals for the creation
@@ -184,18 +182,17 @@ CONTAINS
 !>      04.2005 added pools for a subset of mos [MI]
 !> \author Fawzi Mohamed
 ! **************************************************************************************************
-   SUBROUTINE mpools_rebuild_fm_pools(mpools, mos, blacs_env, para_env, &
+   SUBROUTINE mpools_rebuild_fm_pools(mpools, nao, nmo, blacs_env, para_env, &
                                       nmosub)
       TYPE(qs_matrix_pools_type), POINTER                :: mpools
-      TYPE(mo_set_type), DIMENSION(:), INTENT(IN)        :: mos
+      INTEGER, INTENT(IN)                                :: nao, nmo(:)
       TYPE(cp_blacs_env_type), POINTER                   :: blacs_env
       TYPE(mp_para_env_type), POINTER                    :: para_env
       INTEGER, DIMENSION(2), INTENT(IN), OPTIONAL        :: nmosub
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'mpools_rebuild_fm_pools'
 
-      INTEGER                                            :: handle, ispin, max_nmo, min_nmo, nao, &
-                                                            ncg, nmo, nrg, nspins
+      INTEGER                                            :: handle, ispin, ncg, nrg, nspins
       LOGICAL                                            :: prepare_subset, should_rebuild
       TYPE(cp_fm_pool_type), POINTER                     :: p_att
       TYPE(cp_fm_struct_type), POINTER                   :: fmstruct
@@ -211,7 +208,11 @@ CONTAINS
       IF (.NOT. ASSOCIATED(mpools)) THEN
          CALL mpools_create(mpools)
       END IF
-      nspins = SIZE(mos)
+      nspins = SIZE(nmo)
+      CPASSERT(nspins > 0)
+      IF (ANY(nmo(:) > nmo(1))) THEN
+         CPABORT("The spin channel with the most orbitals must be first.")
+      END IF
 
       IF (ASSOCIATED(mpools%ao_mo_fm_pools)) THEN
          IF (nspins /= SIZE(mpools%ao_mo_fm_pools)) THEN
@@ -223,13 +224,6 @@ CONTAINS
          DO ispin = 1, nspins
             NULLIFY (mpools%ao_mo_fm_pools(ispin)%pool)
          END DO
-      END IF
-
-      IF (ASSOCIATED(mpools%ao_ao_fm_pool)) THEN
-         CALL fm_pool_release(mpools%ao_ao_fm_pool)
-      END IF
-      IF (.NOT. ASSOCIATED(mpools%ao_ao_fm_pool)) THEN
-         NULLIFY (mpools%ao_ao_fm_pool)
       END IF
 
       IF (ASSOCIATED(mpools%mo_mo_fm_pools)) THEN
@@ -272,37 +266,11 @@ CONTAINS
 
       END IF ! prepare_subset
 
-      CALL get_mo_set(mos(1), nao=nao, nmo=min_nmo)
-      max_nmo = min_nmo
-      DO ispin = 2, SIZE(mos)
-         CALL get_mo_set(mos(ispin), nmo=nmo)
-         IF (max_nmo < nmo) THEN
-            CPABORT("the mo with the most orbitals must be the first ")
-         END IF
-         min_nmo = MIN(min_nmo, nmo)
-      END DO
-
       ! aoao pools
-      should_rebuild = .FALSE.
-      DO ispin = 1, nspins
-         p_att => mpools%ao_ao_fm_pool
-         should_rebuild = (should_rebuild .OR. (.NOT. ASSOCIATED(p_att)))
-         IF (.NOT. should_rebuild) THEN
-            fmstruct => fm_pool_get_el_struct(mpools%ao_ao_fm_pool)
-            CALL cp_fm_struct_get(fmstruct, nrow_global=nrg, ncol_global=ncg)
-            CALL get_mo_set(mos(1), nao=nao, nmo=nmo)
-            should_rebuild = nao /= nrg .OR. nao /= ncg
-         END IF
-      END DO
-      IF (should_rebuild) THEN
-         CALL fm_pool_release(mpools%ao_ao_fm_pool)
-
-         CALL cp_fm_struct_create(fmstruct, nrow_global=nao, &
-                                  ncol_global=nao, para_env=para_env, &
-                                  context=blacs_env)
-         CALL fm_pool_create(mpools%ao_ao_fm_pool, fmstruct)
-         CALL cp_fm_struct_release(fmstruct)
-      END IF
+      CALL fm_pool_release(mpools%ao_ao_fm_pool)
+      CALL cp_fm_struct_create(fmstruct, nrow_global=nao, ncol_global=nao, para_env=para_env, context=blacs_env)
+      CALL fm_pool_create(mpools%ao_ao_fm_pool, fmstruct)
+      CALL cp_fm_struct_release(fmstruct)
 
       ! aomo pools
       should_rebuild = .FALSE.
@@ -313,8 +281,7 @@ CONTAINS
             fmstruct => fm_pool_get_el_struct(mpools%ao_mo_fm_pools(ispin) &
                                               %pool)
             CALL cp_fm_struct_get(fmstruct, nrow_global=nrg, ncol_global=ncg)
-            CALL get_mo_set(mos(1), nao=nao, nmo=nmo)
-            should_rebuild = nao /= nrg .OR. nmo /= ncg
+            should_rebuild = nao /= nrg .OR. nmo(ispin) /= ncg
          END IF
       END DO
       IF (should_rebuild) THEN
@@ -322,19 +289,18 @@ CONTAINS
             CALL fm_pool_release(mpools%ao_mo_fm_pools(ispin)%pool)
          END DO
 
-         IF (max_nmo == min_nmo) THEN
+         IF (ALL(nmo == nmo(1))) THEN
             CALL cp_fm_struct_create(fmstruct, nrow_global=nao, &
-                                     ncol_global=max_nmo, para_env=para_env, &
+                                     ncol_global=nmo(1), para_env=para_env, &
                                      context=blacs_env)
-            DO ispin = 1, SIZE(mos)
+            DO ispin = 1, nspins
                CALL fm_pool_create(mpools%ao_mo_fm_pools(ispin)%pool, fmstruct)
             END DO
             CALL cp_fm_struct_release(fmstruct)
          ELSE
-            DO ispin = 1, SIZE(mos)
-               CALL get_mo_set(mos(ispin), nmo=nmo, nao=nao)
+            DO ispin = 1, nspins
                CALL cp_fm_struct_create(fmstruct, nrow_global=nao, &
-                                        ncol_global=nmo, para_env=para_env, &
+                                        ncol_global=nmo(ispin), para_env=para_env, &
                                         context=blacs_env)
                CALL fm_pool_create(mpools%ao_mo_fm_pools(ispin)%pool, &
                                    fmstruct)
@@ -352,8 +318,7 @@ CONTAINS
             fmstruct => fm_pool_get_el_struct(p_att)
             CALL cp_fm_struct_get(fmstruct, nrow_global=nrg, &
                                   ncol_global=ncg)
-            CALL get_mo_set(mos(1), nao=nao, nmo=nmo)
-            should_rebuild = nmo /= nrg .OR. nmo /= ncg
+            should_rebuild = nmo(ispin) /= nrg .OR. nmo(ispin) /= ncg
          END IF
       END DO
       IF (should_rebuild) THEN
@@ -361,21 +326,20 @@ CONTAINS
             CALL fm_pool_release(mpools%mo_mo_fm_pools(ispin)%pool)
          END DO
 
-         IF (max_nmo == min_nmo) THEN
-            CALL cp_fm_struct_create(fmstruct, nrow_global=max_nmo, &
-                                     ncol_global=max_nmo, para_env=para_env, &
+         IF (ALL(nmo == nmo(1))) THEN
+            CALL cp_fm_struct_create(fmstruct, nrow_global=nmo(1), &
+                                     ncol_global=nmo(1), para_env=para_env, &
                                      context=blacs_env)
-            DO ispin = 1, SIZE(mos)
+            DO ispin = 1, nspins
                CALL fm_pool_create(mpools%mo_mo_fm_pools(ispin)%pool, &
                                    fmstruct)
             END DO
             CALL cp_fm_struct_release(fmstruct)
          ELSE
-            DO ispin = 1, SIZE(mos)
+            DO ispin = 1, nspins
                NULLIFY (mpools%mo_mo_fm_pools(ispin)%pool)
-               CALL get_mo_set(mos(ispin), nmo=nmo, nao=nao)
-               CALL cp_fm_struct_create(fmstruct, nrow_global=nmo, &
-                                        ncol_global=nmo, para_env=para_env, &
+               CALL cp_fm_struct_create(fmstruct, nrow_global=nmo(ispin), &
+                                        ncol_global=nmo(ispin), para_env=para_env, &
                                         context=blacs_env)
                CALL fm_pool_create(mpools%mo_mo_fm_pools(ispin)%pool, &
                                    fmstruct)
@@ -395,7 +359,6 @@ CONTAINS
                                                  %pool)
                CALL cp_fm_struct_get(fmstruct, nrow_global=nrg, &
                                      ncol_global=ncg)
-               CALL get_mo_set(mos(1), nao=nao)
                should_rebuild = nao /= nrg .OR. nmosub(ispin) /= ncg
             END IF
          END DO
@@ -408,15 +371,14 @@ CONTAINS
                CALL cp_fm_struct_create(fmstruct, nrow_global=nao, &
                                         ncol_global=nmosub(1), para_env=para_env, &
                                         context=blacs_env)
-               DO ispin = 1, SIZE(mos)
+               DO ispin = 1, nspins
                   CALL fm_pool_create(mpools%ao_mosub_fm_pools(ispin)%pool, fmstruct)
                END DO
                CALL cp_fm_struct_release(fmstruct)
             ELSE
-               DO ispin = 1, SIZE(mos)
-                  CALL get_mo_set(mos(ispin), nao=nao)
+               DO ispin = 1, nspins
                   CALL cp_fm_struct_create(fmstruct, nrow_global=nao, &
-                                           ncol_global=nmosub(1), para_env=para_env, &
+                                           ncol_global=nmosub(ispin), para_env=para_env, &
                                            context=blacs_env)
                   CALL fm_pool_create(mpools%ao_mosub_fm_pools(ispin)%pool, &
                                       fmstruct)
@@ -446,13 +408,13 @@ CONTAINS
                CALL cp_fm_struct_create(fmstruct, nrow_global=nmosub(1), &
                                         ncol_global=nmosub(1), para_env=para_env, &
                                         context=blacs_env)
-               DO ispin = 1, SIZE(mos)
+               DO ispin = 1, nspins
                   CALL fm_pool_create(mpools%mosub_mosub_fm_pools(ispin)%pool, &
                                       fmstruct)
                END DO
                CALL cp_fm_struct_release(fmstruct)
             ELSE
-               DO ispin = 1, SIZE(mos)
+               DO ispin = 1, nspins
                   NULLIFY (mpools%mosub_mosub_fm_pools(ispin)%pool)
                   CALL cp_fm_struct_create(fmstruct, nrow_global=nmosub(ispin), &
                                            ncol_global=nmosub(ispin), para_env=para_env, &

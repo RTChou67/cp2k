@@ -153,7 +153,7 @@ CONTAINS
 
       ! XXXX should get rid of the mpools
       IF (ASSOCIATED(qs_env%mos)) THEN
-         CALL mpools_rebuild_fm_pools(qs_env%mpools, mos=qs_env%mos, &
+         CALL mpools_rebuild_fm_pools(qs_env%mpools, nao=qs_env%mos(1)%nao, nmo=qs_env%mos%nmo, &
                                       blacs_env=blacs_env, para_env=para_env)
       END IF
 

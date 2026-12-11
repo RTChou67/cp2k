@@ -887,7 +887,7 @@ CONTAINS
          ! All local k-points have the same dimensions when initialized.
          NULLIFY (mpools)
          CALL mpools_create(mpools=mpools)
-         CALL mpools_rebuild_fm_pools(mpools=mpools, mos=local_mos, &
+         CALL mpools_rebuild_fm_pools(mpools=mpools, nao=local_mos(1)%nao, nmo=local_mos%nmo, &
                                       blacs_env=blacs_env, para_env=kpoint%para_env_kp)
 
          IF (aux_fit) THEN
