@@ -66,6 +66,10 @@ if(CP2K_USE_CUDA
     list(APPEND CP2K_SRCS_GPU ${CP2K_GRID_SRCS_GPU})
   endif()
 
+  if(CP2K_USE_CUDA)
+    list(APPEND CP2K_SRCS_GPU ${CP2K_ECP_SRCS_CUDA})
+  endif()
+
   if(CP2K_ENABLE_NNP_GPU)
     list(APPEND CP2K_SRCS_GPU ${CP2K_NNP_SRCS_GPU})
     list(APPEND CP2K_SRCS_C ${CP2K_NNP_SRCS_GPU_C})
@@ -93,7 +97,7 @@ if(CP2K_ENABLE_CONSISTENCY_CHECKS)
     "${CP2K_SRCS_F};${CP2K_OFFLOAD_SRCS_F};${CP2K_PROGS_F}" "*.F"
     "${CP2K_EXCLUDED_SRCS_F}")
   cp2k_compare_src_with_list(
-    "${CP2K_GRID_SRCS_GPU};${CP2K_GRID_SRCS_HIP};${CP2K_DBM_SRCS_GPU};${CP2K_FFT_SRCS_GPU};${CP2K_NNP_SRCS_GPU}"
+    "${CP2K_GRID_SRCS_GPU};${CP2K_GRID_SRCS_HIP};${CP2K_DBM_SRCS_GPU};${CP2K_FFT_SRCS_GPU};${CP2K_NNP_SRCS_GPU};${CP2K_ECP_SRCS_CUDA}"
     "*.cu"
     "")
   cp2k_compare_src_with_list("${CP2K_SRCS_CPP}" "*.cpp" "")
@@ -460,6 +464,7 @@ list(
   "xc_semilocal_unittest"
   "skala_periodic_partition_unittest"
   "upf_projector_integrals_unittest"
+  "semilocal_ecp_unittest"
   "upf_local_integrals_unittest"
   "gapw_unittest"
   "kpoint_lattice_fft_unittest"
@@ -512,6 +517,7 @@ add_executable(skala_periodic_partition_unittest
                xc/skala_periodic_partition_unittest.F)
 add_executable(upf_projector_integrals_unittest
                pseudopotentials/upf_projector_integrals_unittest.F)
+add_executable(semilocal_ecp_unittest pseudopotentials/semilocal_ecp_unittest.F)
 add_executable(upf_local_integrals_unittest
                pseudopotentials/upf_local_integrals_unittest.F)
 add_executable(gapw_unittest gapw_unittest.F)

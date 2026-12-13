@@ -3276,16 +3276,21 @@ CONTAINS
       CALL section_create(section, __LOCATION__, name="SOC", &
                           description="Adds spin-orbit coupling to the total energy, the forces and the stress "// &
                           "of DFT, with k points or at the Gamma point. At every "// &
-                          "k point, the Kohn-Sham Hamiltonian plus the spin-orbit part of the GTH "// &
+                          "k point, the Kohn-Sham Hamiltonian plus the spin-orbit part of the "// &
                           "pseudopotentials is diagonalised in the space of all Kohn-Sham orbitals times spin up "// &
-                          "and spin down. The POTENTIAL file must contain the spin-orbit coefficients of every "// &
-                          "element. For spin-restricted, non-magnetic systems with a band gap, "// &
+                          "and spin down. UPF potentials must be fully relativistic and norm-conserving. "// &
+                          "GTH potentials must include spin-orbit coefficients. For semilocal ECPs, "// &
+                          "use POTENTIAL GRPP, POTENTIAL MOLECP with spin-orbit terms, or specify differences "// &
+                          "in KIND%GRPP_CHANNEL. A scalar ECP alone "// &
+                          "does not define a spin-orbit splitting. For spin-restricted, non-magnetic systems with a band gap, "// &
                           "Kohn-Sham DFT with METHOD GPW and LDA or GGA functionals (meta-GGA: energy only), "// &
                           "with or without a pair-potential dispersion correction, and with DFT+U for METHOD "// &
                           "PERTURBATIVE (DFT+U%METHOD LOWDIN or TENSORIAL with k points, MULLIKEN). "// &
+                          "Perturbative SOC also supports GAPW and GAPW_XC. "// &
+                          "A non-linear core correction (NLCC) is supported with GPW and LDA or GGA functionals. "// &
                           "All other settings "// &
                           "(for example UKS, SMEAR, hybrid functionals, non-local van der Waals "// &
-                          "functionals, NLCC pseudopotentials, external fields) stop with an error message.", &
+                          "functionals, external fields) stop with an error message.", &
                           n_keywords=3, n_subsections=1, repeats=.FALSE., citations=[Hartwigsen1998])
 
       NULLIFY (keyword)

@@ -6,7 +6,7 @@
 !--------------------------------------------------------------------------------------------------!
 
 ! **************************************************************************************************
-!> \brief Spin-orbit coupling (SOC) of the GTH pseudopotentials in the total energy, the forces and
+!> \brief Spin-orbit coupling (SOC) of the pseudopotentials in the total energy, the forces and
 !>        the stress, input section DFT%SOC.
 !>
 !>        The spinors are computed in the basis of the SCF orbitals (not of the atomic orbitals):
@@ -21,7 +21,7 @@
 !>
 !>          M^α_nn'(k) = i Σ_μν C*_μn(k) [ Σ_R e^{ik·R} L^α_μν(R) ] C_νn'(k),   α = x, y, z
 !>
-!>        L^α_μν(R): spin-orbit part of the GTH pseudopotentials in the atomic-orbital basis
+!>        L^α_μν(R): spin-orbit part of the pseudopotentials in the atomic-orbital basis
 !>        [Hartwigsen, Goedecker, Hutter, Phys. Rev. B 58, 3641 (1998), Eqs. (18), (19)]; spin
 !>        blocks as in H_KS_spinor_kp. σ = ↑, ↓ label the row blocks 1..n_AO and n_AO+1..2n_AO of h;
 !>        they are the spin functions of a frame rotated by π about y. Spins along the Cartesian z
@@ -78,9 +78,12 @@ MODULE soc_total_energy
                                               cp_logger_type
    USE cp_output_handling,              ONLY: cp_print_key_finished_output,&
                                               cp_print_key_unit_nr
+   USE grpp_methods,                    ONLY: build_core_grpp,&
+                                              has_grpp
    USE input_constants,                 ONLY: &
-        diag_update_method_adiis, plus_u_lowdin, plus_u_mulliken, plus_u_tensorial, sic_none, &
-        soc_method_none, soc_method_perturbative, soc_method_self_consistent, xc_vdw_fun_nonloc
+        diag_update_method_adiis, do_method_gpw, plus_u_lowdin, plus_u_mulliken, plus_u_tensorial, &
+        sic_none, soc_method_none, soc_method_perturbative, soc_method_self_consistent, &
+        xc_vdw_fun_nonloc
    USE input_section_types,             ONLY: section_vals_get,&
                                               section_vals_get_subs_vals,&
                                               section_vals_val_get
@@ -532,11 +535,10 @@ CONTAINS
       IF (MODULO(nelectron, 2) /= 0) THEN
          CPABORT("DFT%SOC needs an even number of electrons (spin-restricted ground state)")
       END IF
-      IF (dft_control%qs_control%gapw_xc) CPABORT("DFT%SOC is not implemented with METHOD GAPW_XC")
-      IF (dft_control%qs_control%gapw .AND. &
+      IF ((dft_control%qs_control%gapw .OR. dft_control%qs_control%gapw_xc) .AND. &
           dft_control%soc_method == soc_method_self_consistent) THEN
          CALL cp_abort(__LOCATION__, "DFT%SOC%METHOD SELF_CONSISTENT is not implemented with "// &
-                       "METHOD GAPW. Use DFT%SOC%METHOD PERTURBATIVE.")
+                       "GAPW or GAPW_XC. Use DFT%SOC%METHOD PERTURBATIVE.")
       END IF
       IF (do_hfx) CPABORT("DFT%SOC is not implemented for hybrid functionals (DFT%XC%HF)")
       ! energy terms and potentials for which the forces of DFT%SOC are neither implemented in
@@ -582,8 +584,9 @@ CONTAINS
          END IF
       END IF
       IF (ASSOCIATED(rho_nlcc)) THEN
-         CALL cp_abort(__LOCATION__, "DFT%SOC is not implemented for pseudopotentials with a "// &
-                       "non-linear core correction (NLCC).")
+         IF (dft_control%qs_control%method_id /= do_method_gpw .OR. dft_control%use_kinetic_energy_density) THEN
+            CPABORT("DFT%SOC with NLCC requires GPW and LDA or GGA")
+         END IF
       END IF
       IF (dft_control%apply_efield .OR. dft_control%apply_efield_field .OR. &
           dft_control%apply_vector_potential .OR. dft_control%apply_period_efield .OR. &
@@ -601,7 +604,7 @@ CONTAINS
           dft_control%qs_control%xtb .OR. dft_control%qs_control%ofgpw .OR. &
           dft_control%qs_control%lrigpw .OR. dft_control%qs_control%rigpw .OR. &
           dft_control%qs_control%do_kg) THEN
-         CPABORT("DFT%SOC is implemented only for Kohn-Sham DFT with METHOD GPW or GAPW")
+         CPABORT("DFT%SOC is implemented only for Kohn-Sham DFT with METHOD GPW, GAPW or GAPW_XC")
       END IF
       IF (calc_forces .AND. dft_control%use_kinetic_energy_density) THEN
          CALL cp_abort(__LOCATION__, "Forces and stress of DFT%SOC are not implemented for "// &
@@ -905,15 +908,18 @@ CONTAINS
       TYPE(kpoint_type), POINTER                         :: kpoints
       REAL(KIND=dp), INTENT(IN)                          :: spinor_energies(:, :)
 
-      INTEGER                                            :: ikp, iw, j, n_ao, nelectron, nkp, u
+      INTEGER                                            :: ikind, ikp, iw, j, n_ao, nelectron, nkp, &
+                                                            u
+      LOGICAL                                            :: upf_soc
       REAL(KIND=dp)                                      :: direct_gap, indirect_gap
       REAL(KIND=dp), DIMENSION(:, :), POINTER            :: xkp
       TYPE(cp_logger_type), POINTER                      :: logger
       TYPE(dft_control_type), POINTER                    :: dft_control
       TYPE(mo_set_type), DIMENSION(:), POINTER           :: mos
       TYPE(qs_energy_type), POINTER                      :: energy
+      TYPE(qs_kind_type), POINTER                        :: qs_kind_set(:)
 
-      CALL get_qs_env(qs_env, dft_control=dft_control, energy=energy, mos=mos)
+      CALL get_qs_env(qs_env, dft_control=dft_control, energy=energy, mos=mos, qs_kind_set=qs_kind_set)
       CALL get_mo_set(mos(1), nao=n_ao, nelectron=nelectron)
       CALL get_kpoint_info(kpoints, nkp=nkp, xkp=xkp)
 
@@ -922,8 +928,22 @@ CONTAINS
                      MAXVAL(spinor_energies(nelectron, :))
       u = cp_logger_get_default_io_unit()
       IF (u > 0) THEN
-         WRITE (u, '(/,T2,A)') &
-            'SOC| Spin-orbit coupling of the GTH pseudopotentials, Hartwigsen et al. 1998'
+         upf_soc = .FALSE.
+         DO ikind = 1, SIZE(qs_kind_set)
+            IF (.NOT. ASSOCIATED(qs_kind_set(ikind)%sgp_potential)) CYCLE
+            IF (ALLOCATED(qs_kind_set(ikind)%sgp_potential%upf_data)) THEN
+               upf_soc = upf_soc .OR. qs_kind_set(ikind)%sgp_potential%upf_data%has_so
+            END IF
+         END DO
+         IF (upf_soc .AND. has_grpp(qs_kind_set)) THEN
+            WRITE (u, '(/,T2,A)') 'SOC| Spin-orbit coupling including NC UPF projectors and explicit GRPP channels'
+         ELSE IF (upf_soc) THEN
+            WRITE (u, '(/,T2,A)') 'SOC| Spin-orbit coupling including fully relativistic NC UPF projectors'
+         ELSE IF (has_grpp(qs_kind_set)) THEN
+            WRITE (u, '(/,T2,A)') 'SOC| Spin-orbit coupling including explicit GRPP channels'
+         ELSE
+            WRITE (u, '(/,T2,A)') 'SOC| Spin-orbit coupling of the GTH pseudopotentials, Hartwigsen et al. 1998'
+         END IF
          SELECT CASE (dft_control%soc_method)
          CASE (soc_method_perturbative)
             WRITE (u, '(T2,A,T61,A20)') 'SOC| Method', 'PERTURBATIVE'
@@ -1121,7 +1141,7 @@ CONTAINS
                                                             soc_density_matrix_rs, zero_density
       TYPE(dft_control_type), POINTER                    :: dft_control
       TYPE(neighbor_list_set_p_type), DIMENSION(:), &
-         POINTER                                         :: sab_orb, sap_ppnl
+         POINTER                                         :: sab_orb, sac_ppl, sap_ppnl
       TYPE(particle_type), DIMENSION(:), POINTER         :: particle_set
       TYPE(qs_force_type), DIMENSION(:), POINTER         :: force
       TYPE(qs_kind_type), DIMENSION(:), POINTER          :: qs_kind_set
@@ -1132,7 +1152,7 @@ CONTAINS
       CALL get_qs_env(qs_env, qs_kind_set=qs_kind_set, atomic_kind_set=atomic_kind_set, &
                       particle_set=particle_set, &
                       dft_control=dft_control, matrix_s_kp=matrix_s, sab_orb=sab_orb, &
-                      sap_ppnl=sap_ppnl, force=force, virial=virial)
+                      sap_ppnl=sap_ppnl, sac_ppl=sac_ppl, force=force, virial=virial)
       CALL get_kpoint_info(kpoints, cell_to_index=cell_to_index)
       use_virial = virial%pv_availability .AND. (.NOT. virial%pv_numer)
       nimages = dft_control%nimages
@@ -1162,11 +1182,15 @@ CONTAINS
          CALL cp_dbcsr_alloc_block_from_nbl(zero_density(1, i_img)%matrix, sab_orb)
          CALL dbcsr_set(zero_density(1, i_img)%matrix, 0.0_dp)
       END DO
-      CALL build_core_ppnl(potential_scratch, zero_density, force, virial, .TRUE., use_virial, 1, &
-                           qs_kind_set, atomic_kind_set, particle_set, sab_orb, sap_ppnl, &
-                           dft_control%qs_control%eps_ppnl, nimages=nimages, &
-                           cell_to_index=cell_to_index, &
-                           basis_type="ORB", matrix_l=matrix_l, matrix_p_l=soc_density_matrix_rs)
+      IF (ASSOCIATED(sap_ppnl)) CALL build_core_ppnl(potential_scratch, zero_density, force, virial, .TRUE., use_virial, 1, &
+                                                     qs_kind_set, atomic_kind_set, particle_set, sab_orb, sap_ppnl, &
+                                                     dft_control%qs_control%eps_ppnl, nimages=nimages, &
+                                                     cell_to_index=cell_to_index, &
+                                                     basis_type="ORB", matrix_l=matrix_l, matrix_p_l=soc_density_matrix_rs)
+      IF (has_grpp(qs_kind_set)) THEN
+         CALL build_core_grpp(matrix_l, soc_density_matrix_rs, force, virial, .TRUE., use_virial, qs_kind_set, &
+                              atomic_kind_set, sab_orb, sac_ppl, nimages, cell_to_index, "ORB", .TRUE.)
+      END IF
 
       CALL dbcsr_deallocate_matrix_set(matrix_l)
       CALL dbcsr_deallocate_matrix_set(potential_scratch)

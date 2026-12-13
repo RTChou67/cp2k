@@ -45,6 +45,7 @@ MODULE core_ppnl
                                               release_sap_int,&
                                               sap_int_type,&
                                               sap_sort
+   USE semilocal_ecp,                   ONLY: ecp_release
    USE upf_projector_integrals,         ONLY: upf_projector_init,&
                                               upf_projector_overlap,&
                                               upf_projector_type
@@ -270,7 +271,9 @@ CONTAINS
                   END IF
                END IF
                IF (do_soc .AND. ALLOCATED(sgp_potential%upf_data)) THEN
-                  CPABORT("Spin-orbit UPF projectors are not supported")
+                  IF (.NOT. ALLOCATED(sgp_potential%upf_projectors%d_so)) THEN
+                     CPABORT("SOC needs fully relativistic NC UPFs")
+                  END IF
                END IF
             END IF
          END DO
@@ -470,12 +473,19 @@ CONTAINS
                   np = ncoa
                   ALLOCATE (upf_int(np, nb, maxder))
                   CALL upf_projector_overlap(upf, la_max(iset), zeta(:npgfa(iset), iset), &
-                                             rac, nder, upf_int)
+                                             rac, nder, upf_int, use_device=SIZE(upf%r)*npgfa(iset)* &
+                                             (la_max(iset) + nder + upf%lmax + 1) >= 8192)
                   DO i = 1, maxder
                      clist%acint(sgfa:sgfa + na - 1, 1:nb, i) = &
                         MATMUL(TRANSPOSE(sphi_a(1:np, sgfa:sgfa + na - 1)), upf_int(:, :, i))
                   END DO
                   clist%achint(sgfa:sgfa + na - 1, :, 1) = MATMUL(clist%acint(sgfa:sgfa + na - 1, :, 1), upf%d)
+                  IF (do_soc) THEN
+                     DO i = 1, 3
+                        clist%alkint(sgfa:sgfa + na - 1, :, i) = &
+                           MATMUL(clist%acint(sgfa:sgfa + na - 1, :, 1), upf%d_so(:, :, i))
+                     END DO
+                  END IF
                   DEALLOCATE (upf_int)
                ELSE
                   ! SGP potential
@@ -511,6 +521,7 @@ CONTAINS
 
          DEALLOCATE (sab, ai_work, work)
          IF (do_soc) DEALLOCATE (work_l)
+         CALL ecp_release()
 !$OMP END PARALLEL
 
          ! Set up a sorting index

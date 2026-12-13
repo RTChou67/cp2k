@@ -401,6 +401,9 @@ list(
   kpoint_z_vector_solver.F
   kpsym.F
   pseudopotentials/libgrpp_integrals.F
+  pseudopotentials/semilocal_ecp.F
+  pseudopotentials/relativistic_ecp.F
+  pseudopotentials/grpp_methods.F
   libint_2c_3c.F
   coulomb_integral_interface.F
   libint_wrapper.F
@@ -1680,6 +1683,8 @@ set(CP2K_GRID_SRCS_GPU
     grid/gpu/grid_gpu_context.cu)
 
 set(CP2K_DBM_SRCS_GPU dbm/dbm_multiply_gpu_kernel.cu)
+
+set(CP2K_ECP_SRCS_CUDA pseudopotentials/semilocal_ecp_gpu.cu)
 set(CP2K_DBM_SRCS_GPU_C dbm/dbm_multiply_opencl.c dbm/dbm_multiply_gpu.c)
 
 set(CP2K_FFT_SRCS_GPU fft/gpu/fft_gpu_kernels.cu)
@@ -1705,6 +1710,7 @@ set(CP2K_PROGS_F
     pseudopotentials/atom_upf_unittest.F
     xc/xc_semilocal_unittest.F
     pseudopotentials/upf_projector_integrals_unittest.F
+    pseudopotentials/semilocal_ecp_unittest.F
     pseudopotentials/upf_local_integrals_unittest.F
     gapw_unittest.F
     kpoint_lattice_fft_unittest.F
