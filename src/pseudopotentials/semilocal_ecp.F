@@ -1128,8 +1128,9 @@ CONTAINS
 !> \param atom_energy Per-centre energy from the input density.
 !> \param scratch Reusable storage private to this worker.
 !> \param channels Optional compact radial rules.
+!> \param panel_size Number of radial nodes in a full panel for the diagonal metric.
 ! **************************************************************************************************
-   SUBROUTINE integrate(center, pot, r, w, forces, atom_energy, scratch, channels)
+   SUBROUTINE integrate(center, pot, r, w, forces, atom_energy, scratch, channels, panel_size)
       TYPE(ecp_center), INTENT(INOUT)                    :: center
       TYPE(sgp_potential_type), INTENT(IN)               :: pot
       REAL(dp), INTENT(IN)                               :: r(:), w(:, :)
@@ -1137,6 +1138,7 @@ CONTAINS
       REAL(dp), INTENT(INOUT)                            :: atom_energy
       TYPE(ecp_work), INTENT(INOUT), TARGET              :: scratch
       TYPE(radial_channel), INTENT(IN), OPTIONAL         :: channels(0:)
+      INTEGER, INTENT(IN), OPTIONAL                      :: panel_size
 
       INTEGER                                            :: axis, extra, first, g, i, j, k, l, m, n, &
                                                             nr, nt, off, rows, tile, x
@@ -1168,8 +1170,9 @@ CONTAINS
          END ASSOCIATE
       END DO
       IF (k == 0) RETURN
-      ! Reuse a worker's high-water mark with exact leading dimensions.
+      ! Keep a full panel's AO tile width even for a short final radial panel.
       tile = MIN(n, k)
+      IF (PRESENT(panel_size)) tile = MIN(k, panel_size*(pot%sl_lmax + 1)**2)
       response = ASSOCIATED(center%pairs(1)%hy)
       extra = MERGE(1, 0, forces .OR. response)
       off = n*k*(1 + 3*extra)
@@ -1349,7 +1352,7 @@ CONTAINS
             DO i = 1, SIZE(buf%nodes), nq
                last = MIN(SIZE(buf%nodes), i + nq - 1)
                CALL integrate(item%center, item%pot, buf%nodes(i:last), buf%quadrature(i:last, :), &
-                              forces, item%energy, scratch)
+                              forces, item%energy, scratch, panel_size=MIN(nq, SIZE(buf%nodes)))
             END DO
          END ASSOCIATE
       END DO
