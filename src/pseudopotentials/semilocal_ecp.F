@@ -9,8 +9,7 @@
 !> \brief Scalar semilocal ECPs using the UPF angular expansion and radial quadrature.
 ! **************************************************************************************************
 MODULE semilocal_ecp
-   USE ai_cartesian_operators, ONLY: cartesian_ladder, &
-                                     cartesian_ladder_map
+   USE ai_cartesian_operators, ONLY: cartesian_ladder_map
    USE basis_set_types, ONLY: gto_basis_set_type
    USE external_potential_types, ONLY: sgp_potential_type
    USE kinds, ONLY: dp
@@ -56,12 +55,12 @@ MODULE semilocal_ecp
 
    TYPE, PUBLIC :: ecp_work
       REAL(dp), ALLOCATABLE :: panel(:), primitive(:)
-      INTEGER, ALLOCATABLE :: map(:, :, :)
    END TYPE ecp_work
 
    TYPE primitive_group
       INTEGER :: iset = 0, first = 0, last = 0, start = 0, nsgf = 0, offset = 0
       REAL(dp) :: radius = 0.0_dp
+      REAL(dp), ALLOCATABLE :: coeff(:, :, :, :)
    END TYPE primitive_group
 
    TYPE, PUBLIC :: ecp_neighbour
@@ -550,6 +549,65 @@ CONTAINS
    END FUNCTION panel_end
 
 ! **************************************************************************************************
+!> \brief Translate the contracted polynomials and their centre derivatives once per primitive group.
+!> \param basis Gaussian basis on the orbital image.
+!> \param shift Cartesian translation from the ECP to the orbital centre.
+!> \param rac ECP position minus orbital centre.
+!> \param group Primitive range and its projection coefficients.
+!> \param extra One additional degree for centre derivatives.
+! **************************************************************************************************
+   SUBROUTINE project_coefficients(basis, shift, rac, group, extra)
+      TYPE(gto_basis_set_type), INTENT(IN)               :: basis
+      REAL(dp), INTENT(IN)                               :: shift(:, :), rac(3)
+      TYPE(primitive_group), INTENT(INOUT)               :: group
+      INTEGER, INTENT(IN)                                :: extra
+
+      INTEGER                                            :: axis, degree, first, i, ip, iset, j, k, &
+                                                            lower, nc, raised
+      REAL(dp)                                           :: scale, v
+      INTEGER :: map(4, ncoset(basis%lmax(group%iset)))
+
+      iset = group%iset
+      degree = basis%lmax(iset)
+      k = ncoset(degree)
+      nc = ncoset(degree + extra)
+      ALLOCATE (group%coeff(nc, group%nsgf, 0:3*extra, group%first:group%last))
+      ASSOCIATE (coeff => group%coeff)
+         ! A translated monomial only contains itself and lower degrees.
+         DO ip = group%first, group%last
+            first = (ip - 1)*k
+            DO j = 1, group%nsgf
+               coeff(:, j, 0, ip) = 0.0_dp
+               DO i = 1, k
+                  v = basis%sphi(first + i, group%start + j - 1)
+                  IF (v == 0.0_dp) CYCLE
+                  coeff(:i, j, 0, ip) = coeff(:i, j, 0, ip) + v*shift(i, :i)
+               END DO
+            END DO
+         END DO
+
+         ! For u measured from the ECP, apply 2*z*(u + rac) - d/du to
+         ! the translated polynomial by scattering each monomial coefficient.
+         DO axis = 1, 3*extra
+            CALL cartesian_ladder_map(degree, 0, axis, map)
+            DO ip = group%first, group%last
+               scale = 2.0_dp*basis%zet(ip, iset)
+               DO j = 1, group%nsgf
+                  coeff(:, j, axis, ip) = (scale*rac(axis))*coeff(:, j, 0, ip)
+                  DO i = 1, k
+                     raised = map(2, i)
+                     lower = map(3, i)
+                     v = coeff(i, j, 0, ip)
+                     coeff(raised, j, axis, ip) = coeff(raised, j, axis, ip) + scale*v
+                     coeff(lower, j, axis, ip) = coeff(lower, j, axis, ip) - map(4, i)*v
+                  END DO
+               END DO
+            END DO
+         END DO
+      END ASSOCIATE
+   END SUBROUTINE project_coefficients
+
+! **************************************************************************************************
 !> \brief Evaluate a projected basis image once for all its partners on this interval.
 !> \param site Basis image.
 !> \param r Radial nodes.
@@ -558,20 +616,19 @@ CONTAINS
 !> \param channels Selected radii per angular momentum, if compressed.
 ! **************************************************************************************************
    SUBROUTINE project(site, r, panel, scratch, channels)
-      TYPE(ecp_neighbour), INTENT(IN)                    :: site
+      TYPE(ecp_neighbour), INTENT(INOUT)                 :: site
       REAL(dp), INTENT(IN)                               :: r(:)
       REAL(dp), CONTIGUOUS, INTENT(INOUT)                :: panel(:, :, 0:)
       TYPE(ecp_work), INTENT(INOUT), TARGET              :: scratch
       TYPE(radial_channel), INTENT(IN), OPTIONAL         :: channels(0:)
 
-      INTEGER                                            :: axis, degree, ell, extra, first, g, i, &
-                                                            ip, iset, j, k, lambda, lmax, m, n, &
-                                                            nc, ncells, nh, nharm, nr, ns, off, &
+      INTEGER                                            :: axis, degree, ell, extra, g, i, ip, &
+                                                            iset, j, k, lambda, lmax, m, n, nc, &
+                                                            ncells, nh, nharm, nr, ns, off, &
                                                             offset, q, rows, s
-      INTEGER, CONTIGUOUS, POINTER                       :: map(:, :, :)
       REAL(dp)                                           :: fac, z
-      REAL(dp), CONTIGUOUS, POINTER                      :: cart(:, :), centered(:, :), deriv(:, :), &
-                                                            f(:), powers(:, :), radial(:, :)
+      REAL(dp), CONTIGUOUS, POINTER                      :: centered(:, :), f(:), powers(:, :), &
+                                                            radial(:, :)
 
       nr = SIZE(r)
       nh = SIZE(site%angular, 2)
@@ -581,7 +638,7 @@ CONTAINS
          lmax = MAXVAL(basis%lmax(:basis%nset)) + extra
          ns = ncoset(lmax)
          nharm = lmax + NINT(SQRT(REAL(nh, dp)))
-         ncells = (nr + 1)*nharm + nr*(lmax + 1) + (2 + extra)*n*ns
+         ncells = (nr + 1)*nharm + nr*(lmax + 1) + n*ns
          CALL reserve(scratch%primitive, ncells)
          f(0:nharm - 1) => scratch%primitive(1:nharm)
          radial(1:nr, 0:nharm - 1) => scratch%primitive(nharm + 1:(nr + 1)*nharm)
@@ -589,15 +646,6 @@ CONTAINS
          powers(1:nr, 0:lmax) => scratch%primitive(off + 1:off + nr*(lmax + 1))
          off = off + nr*(lmax + 1)
          centered(1:n, 1:ns) => scratch%primitive(off + 1:off + n*ns)
-         cart(1:n, 1:ns) => scratch%primitive(off + n*ns + 1:off + 2*n*ns)
-         IF (extra > 0) deriv(1:n, 1:ns) => scratch%primitive(off + 2*n*ns + 1:ncells)
-         IF (extra > 0) THEN
-            IF (ALLOCATED(scratch%map)) THEN
-               IF (SIZE(scratch%map, 2) < ns) DEALLOCATE (scratch%map)
-            END IF
-            IF (.NOT. ALLOCATED(scratch%map)) ALLOCATE (scratch%map(4, ns, 3))
-            map => scratch%map
-         END IF
          powers(:, 0) = 1.0_dp
          DO k = 1, UBOUND(powers, 2)
             powers(:, k) = powers(:, k - 1)*r
@@ -609,9 +657,7 @@ CONTAINS
                degree = basis%lmax(iset)
                nc = ncoset(degree + extra)
                k = ncoset(degree)
-               DO axis = 1, UBOUND(panel, 3)
-                  CALL cartesian_ladder_map(degree, 0, axis, map(:, :k, axis))
-               END DO
+               IF (.NOT. ALLOCATED(group%coeff)) CALL project_coefficients(basis, site%shift, site%r, group, extra)
                DO ip = group%first, group%last
                   z = basis%zet(ip, iset)
                   IF (.NOT. active(z, site%dist, r(1), r(nr))) CYCLE
@@ -661,19 +707,13 @@ CONTAINS
                         END DO
                      END DO
                   END DO
-                  CALL DGEMM("N", "T", n, nc, nc, 1.0_dp, centered(1, 1), n, &
-                             site%shift(1, 1), SIZE(site%shift, 1), 0.0_dp, cart(1, 1), n)
-                  first = (ip - 1)*k + 1
-                  CALL DGEMM("N", "N", n, group%nsgf, k, 1.0_dp, cart(1, 1), n, &
-                             basis%sphi(first, group%start), SIZE(basis%sphi, 1), 1.0_dp, &
-                             panel(1, group%offset + 1, 0), n)
-                  DO axis = 1, UBOUND(panel, 3)
-                     CALL cartesian_ladder(cart(:, :nc), deriv(:, :k), map(:, :k, axis), .TRUE., z, 0.0_dp, .TRUE.)
-                     CALL DGEMM("N", "N", n, group%nsgf, k, 1.0_dp, deriv(1, 1), n, &
-                                basis%sphi(first, group%start), SIZE(basis%sphi, 1), 1.0_dp, &
-                                panel(1, group%offset + 1, axis), n)
+                  DO axis = 0, UBOUND(panel, 3)
+                     CALL DGEMM("N", "N", n, group%nsgf, MERGE(k, nc, axis == 0), 1.0_dp, centered(1, 1), n, &
+                                group%coeff(1, 1, axis, ip), nc, 1.0_dp, panel(1, group%offset + 1, axis), n)
                   END DO
                END DO
+               ! Compressed channels use a single radial panel.
+               IF (PRESENT(channels)) DEALLOCATE (group%coeff)
             END ASSOCIATE
          END DO
       END ASSOCIATE
@@ -1477,13 +1517,10 @@ CONTAINS
       TYPE(ecp_packet), INTENT(INOUT), TARGET            :: buf
       TYPE(ecp_device_job), INTENT(OUT)                  :: job
 
-      INTEGER                                            :: axis, column, degree, extra, first, g, &
-                                                            i, ip, iset, j, k, nangle, nc, nh, np, &
-                                                            nr, ns, nt, offset, order, s, t, term
-      INTEGER, ALLOCATABLE                               :: map(:, :, :)
+      INTEGER                                            :: column, degree, extra, g, i, ip, iset, &
+                                                            j, k, nangle, nc, nh, np, nr, ns, nt, &
+                                                            offset, order, s, term
       REAL(dp)                                           :: empty(0, 0), unused
-      REAL(dp), ALLOCATABLE                              :: contracted(:, :, :, :), &
-                                                            transform(:, :, :)
 
       pack_device = .FALSE.
       nr = SIZE(buf%nodes)
@@ -1535,49 +1572,31 @@ CONTAINS
                ns = ncoset(degree)
                nangle = ns*nh*(degree + lmax + 1)
                buf%angles(offset + 1:offset + nangle) = RESHAPE(site%angular(:ns, :, :degree + lmax), [nangle])
-               ALLOCATE (transform(ns, ns, 0:3*extra), map(4, ns, 3*extra))
-               transform(:, :, 0) = site%shift(:ns, :ns)
                DO g = 1, SIZE(site%groups)
                   ASSOCIATE (group => site%groups(g))
                      iset = group%iset
-                     degree = basis%lmax(iset)
-                     nc = ncoset(degree + extra)
-                     t = ncoset(degree)
-                     DO axis = 1, 3*extra
-                        CALL cartesian_ladder_map(degree, 0, axis, map(:, :t, axis))
-                     END DO
-                     ALLOCATE (contracted(group%nsgf, nc, 0:3*extra, group%first:group%last))
+                     CALL project_coefficients(basis, site%shift, site%r, group, extra)
+                     nc = SIZE(group%coeff, 1)
                      DO ip = group%first, group%last
-                        first = (ip - 1)*t + 1
                         buf%exps(:, np + ip - group%first + 1) = [basis%zet(ip, iset), site%dist]
-                        DO axis = 0, 3*extra
-                           IF (axis > 0) THEN
-                              CALL cartesian_ladder(site%shift(:nc, :nc), transform(:t, :nc, axis), &
-                                                    map(:, :t, axis), .TRUE., basis%zet(ip, iset), 0.0_dp, .FALSE.)
-                           END IF
-                           CALL DGEMM("T", "N", group%nsgf, nc, t, 1.0_dp, basis%sphi(first, group%start), &
-                                      SIZE(basis%sphi, 1), transform(1, 1, axis), ns, 0.0_dp, &
-                                      contracted(1, 1, axis, ip), group%nsgf)
-                        END DO
                      END DO
                      DO j = 1, group%nsgf
                         column = group%offset + j
                         buf%columns(column - 1) = term
                         DO ip = group%first, group%last
                            DO s = 1, nc
-                              IF (ALL(contracted(j, s, :, ip) == 0.0_dp)) CYCLE
+                              IF (ALL(group%coeff(s, j, :, ip) == 0.0_dp)) CYCLE
                               term = term + 1
                               buf%terms(:, term) = [np + ip - group%first, offset + s - 1, ns, SUM(indco(:, s))]
                               buf%coeff(:, term) = 0.0_dp
-                              buf%coeff(0:3*extra, term) = contracted(j, s, :, ip)
+                              buf%coeff(0:3*extra, term) = group%coeff(s, j, :, ip)
                            END DO
                         END DO
                      END DO
-                     DEALLOCATE (contracted)
+                     DEALLOCATE (group%coeff)
                      np = np + group%last - group%first + 1
                   END ASSOCIATE
                END DO
-               DEALLOCATE (transform, map)
                offset = offset + nangle
             END ASSOCIATE
          END ASSOCIATE
