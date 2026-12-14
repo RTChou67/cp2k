@@ -647,21 +647,22 @@ CONTAINS
                   zmax = MAX(zmax, MAXVAL(basis_set_a%zet(:basis_set_a%npgf(is), is)))
                END DO
             END DO
-            DO kind = 1, nkind
-               IF (kind_work(kind) == 0.0_dp) CYCLE
-               CALL get_qs_kind(qs_kind_set(kind), sgp_potential=sgp_potential)
-               CALL ecp_compress(plans(kind), sgp_potential, zmax, kind_work(kind)/workers)
-            END DO
             IF (ntasks > 1) THEN
                CALL sort(cost, ntasks, order)
                tasks(:ntasks) = tasks(order)
             END IF
             batch = 1
 #if defined(__OFFLOAD_CUDA)
-            IF (.NOT. ecp_prefer_device(centers, plans, workers)) plans%use_device = .FALSE.
+            ! CPU integration can compress individual channels, including for displacement response.
+            IF (do_dR .OR. .NOT. ecp_prefer_device(centers, plans, workers)) plans%use_device = .FALSE.
             ! Pair similar-sized tasks when there are enough to fill the team.
             IF (ANY(plans%use_device) .AND. ntasks >= 2*workers) batch = 2
 #endif
+            DO kind = 1, nkind
+               IF (kind_work(kind) == 0.0_dp) CYCLE
+               CALL get_qs_kind(qs_kind_set(kind), sgp_potential=sgp_potential)
+               CALL ecp_compress(plans(kind), sgp_potential, zmax, kind_work(kind)/workers)
+            END DO
          END BLOCK
 !$OMP END SINGLE
          ALLOCATE (requests(batch))
