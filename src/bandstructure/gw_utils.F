@@ -176,13 +176,11 @@ MODULE gw_utils
    USE rpa_gw_im_time_util,             ONLY: build_ao_propagator
    USE scf_control_types,               ONLY: scf_control_type
    USE smearing_utils,                  ONLY: Smearkp
-   USE time_frequency_grids,            ONLY: build_finite_temperature_minimax_grid,&
-                                              build_finite_temperature_sigma_grid,&
-                                              build_minimax_time_frequency_grid,&
-                                              minimax_energy_range_kept_in_input,&
-                                              time_frequency_grid_release,&
-                                              time_frequency_grid_type,&
-                                              transform_time_to_frequency
+   USE time_frequency_grids,            ONLY: &
+        build_finite_temperature_minimax_grid, build_finite_temperature_sigma_grid, &
+        build_minimax_frequency_grid, build_minimax_time_grid, fit_minimax_transforms, &
+        minimax_energy_range_kept_in_input, time_frequency_grid_release, time_frequency_grid_type, &
+        transform_time_to_frequency
    USE util,                            ONLY: sort
 #include "../base/base_uses.f90"
 
@@ -201,10 +199,6 @@ MODULE gw_utils
 
    ! relative eigenvalue cut x_c of the RI metric in the Γ-point correction: drops λ < x_c λ_max
    REAL(KIND=dp), PARAMETER, PRIVATE :: metric_cut_q0_correction = 1.0E-4_dp
-
-   ! grid points per order of magnitude of the energy range: numerically stable weights of the
-   ! minimax Fourier integration
-   INTEGER, PARAMETER, PRIVATE :: num_points_per_magnitude = 200
 
 CONTAINS
 
@@ -4069,7 +4063,7 @@ CONTAINS
                                                             n_nearest, n_top, u
       INTEGER, ALLOCATABLE                               :: matsubara_index(:)
       REAL(KIND=dp) :: cbm, energy_min, energy_span, fit_errors(2), largest_energy, &
-         omega_over_pi_kT, sigma_fit_error, table_errors(2), unused_error, vbm, x_max
+         omega_over_pi_kT, sigma_fit_error, table_errors(2), vbm, x_max
       TYPE(time_frequency_grid_type)                     :: zero_temperature_grid
 
       CALL timeset(routineN, handle)
@@ -4090,14 +4084,8 @@ CONTAINS
          vbm = MAXVAL(bs_env%eigenval_scf, MASK=bs_env%eigenval_scf <= bs_env%e_fermi(1))
          cbm = MINVAL(bs_env%eigenval_scf, MASK=bs_env%eigenval_scf > bs_env%e_fermi(1))
          energy_min = MAX(cbm - vbm, pi*bs_env%temperature)
-         CALL build_minimax_time_frequency_grid(bs_env%num_time_freq_points, energy_min, &
-                                                energy_span, bs_env%regularization_minimax, &
-                                                num_points_per_magnitude, &
-                                                zero_temperature_grid, &
-                                                build_frequency=.TRUE., build_time=.FALSE., &
-                                                build_transforms=.FALSE., build_sine=.FALSE., &
-                                                time_scaling=2.0_dp, time_weight_scaling=1.0_dp, &
-                                                max_fit_error=unused_error, print_warning=.FALSE.)
+         CALL build_minimax_frequency_grid(bs_env%num_time_freq_points, energy_min, energy_span, &
+                                           zero_temperature_grid, print_warning=.FALSE.)
          ! ν_n = (2n+1)πk_BT closest to ω_j; ω_j with the same closest ν_n give one point. Σ(iτ) on
          ! (-β/2, β/2) determines Σ(iω) only at the ν_n: in between, the fit error of the transform
          ! is 1E-3 to 0.3 for ω < 10 k_BT
@@ -4170,8 +4158,7 @@ CONTAINS
                                                             n_top, num_time_freq_points, u
       LOGICAL                                            :: static_cohsex
       REAL(KIND=dp)                                      :: E_max, E_max_grid, E_max_ispin, E_min, &
-                                                            E_min_grid, E_min_ispin, E_range, &
-                                                            max_error_min, max_error_sigma
+                                                            E_min_grid, E_min_ispin, E_range
       REAL(KIND=dp), ALLOCATABLE                         :: energy_below_vbm(:)
       TYPE(section_vals_type), POINTER                   :: input
 
@@ -4251,26 +4238,26 @@ CONTAINS
 
       E_range = E_max_grid/E_min_grid
 
-      ! num_points_per_magnitude: for numerically stable minimax Fourier integration weights
-      CALL build_minimax_time_frequency_grid(num_time_freq_points, E_min_grid, E_max_grid, &
-                                             bs_env%regularization_minimax, &
-                                             num_points_per_magnitude, bs_env%time_frequency_grid, &
-                                             build_frequency=.TRUE., build_time=.TRUE., build_transforms=.TRUE., &
-                                             build_sine=.TRUE., time_scaling=2.0_dp, time_weight_scaling=1.0_dp, &
-                                             max_fit_error=max_error_min, print_warning=.FALSE.)
+      CALL build_minimax_frequency_grid(num_time_freq_points, E_min_grid, E_max_grid, &
+                                        bs_env%time_frequency_grid, print_warning=.FALSE.)
+      CALL build_minimax_time_grid(num_time_freq_points, E_min_grid, E_max_grid, bs_env%time_frequency_grid, &
+                                   time_scaling=2.0_dp, time_weight_scaling=1.0_dp)
+      CALL fit_minimax_transforms(bs_env%time_frequency_grid, E_min_grid, E_max_grid, &
+                                  bs_env%regularization_minimax, build_sine=.TRUE.)
 
       ! Σ^c(iτ) -> Σ^c(iω) has its own weights: for NEVANLINNA, a truncated SVD keeps the samples
       ! of Σ^c(iω) causal, and the fit reaches up to sigma_fit_scale*E_max, as the poles of Σ^c at
       ! ϵ_a + Ω_s lie beyond the largest KS transition; χ and W keep the regularized weights on
       ! [E_min, E_max] and do not depend on the analytic continuation
       IF (bs_env%ac_method == gw_ac_nevanlinna) THEN
-         CALL build_minimax_time_frequency_grid(num_time_freq_points, E_min, E_max, bs_env%regularization_minimax, &
-                                                num_points_per_magnitude, bs_env%time_frequency_grid_sigma, &
-                                                build_frequency=.TRUE., build_time=.TRUE., build_transforms=.TRUE., &
-                                                build_sine=.TRUE., time_scaling=2.0_dp, time_weight_scaling=1.0_dp, &
-                                                max_fit_error=max_error_sigma, print_warning=.FALSE., &
-                                                rcond=nevanlinna_rcond_weights, &
-                                                fit_energy_max=nevanlinna_sigma_fit_scale*E_max)
+         CALL build_minimax_frequency_grid(num_time_freq_points, E_min, E_max, &
+                                           bs_env%time_frequency_grid_sigma, print_warning=.FALSE.)
+         CALL build_minimax_time_grid(num_time_freq_points, E_min, E_max, bs_env%time_frequency_grid_sigma, &
+                                      time_scaling=2.0_dp, time_weight_scaling=1.0_dp)
+         CALL fit_minimax_transforms(bs_env%time_frequency_grid_sigma, E_min, E_max, &
+                                     bs_env%regularization_minimax, build_sine=.TRUE., &
+                                     rcond=nevanlinna_rcond_weights, &
+                                     fit_energy_max=nevanlinna_sigma_fit_scale*E_max)
       ELSE
          bs_env%time_frequency_grid_sigma = bs_env%time_frequency_grid
       END IF

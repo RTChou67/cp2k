@@ -123,7 +123,9 @@ MODULE rpa_main
                                               dealloc_im_time,&
                                               remove_scaling_factor_rpa
    USE time_frequency_grids,            ONLY: build_clenshaw_grid,&
-                                              build_minimax_time_frequency_grid,&
+                                              build_minimax_frequency_grid,&
+                                              build_minimax_time_grid,&
+                                              fit_minimax_transforms,&
                                               minimax_energy_range_kept_in_input,&
                                               time_frequency_grid_release,&
                                               time_frequency_grid_type
@@ -1935,7 +1937,6 @@ CONTAINS
       TYPE(time_frequency_grid_type), INTENT(OUT)        :: grid
 
       CHARACTER(LEN=*), PARAMETER                        :: routineN = 'get_minimax_grid'
-      INTEGER, PARAMETER                                 :: num_points_per_magnitude = 200
 
       INTEGER                                            :: handle, ierr, jquad
       REAL(KIND=dp)                                      :: E_Range, Emax, Emin, max_error_min
@@ -1964,16 +1965,18 @@ CONTAINS
       END IF
       CALL time_frequency_grid_release(grid)
 
-      CALL build_minimax_time_frequency_grid(num_integ_points, Emin, Emax, &
-                                             qs_env%mp2_env%ri_g0w0%regularization_minimax, &
-                                             num_points_per_magnitude, grid, &
-                                             build_frequency=.NOT. do_ri_sos_laplace_mp2, &
-                                             build_time=do_im_time .OR. do_ri_sos_laplace_mp2, &
-                                             build_transforms=do_im_time .AND. .NOT. do_ri_sos_laplace_mp2, &
-                                             build_sine=do_im_time .AND. (.NOT. do_ri_sos_laplace_mp2) .AND. do_gw_im_time, &
-                                             time_scaling=MERGE(1.0_dp, 2.0_dp, do_ri_sos_laplace_mp2), &
-                                             time_weight_scaling=MERGE(1.0_dp, 2.0_dp, do_ri_sos_laplace_mp2), &
-                                             max_fit_error=max_error_min, print_warning=.TRUE.)
+      IF (do_ri_sos_laplace_mp2) THEN
+         CALL build_minimax_time_grid(num_integ_points, Emin, Emax, grid, &
+                                      time_scaling=1.0_dp, time_weight_scaling=1.0_dp)
+      ELSE
+         CALL build_minimax_frequency_grid(num_integ_points, Emin, Emax, grid, print_warning=.TRUE.)
+         IF (do_im_time) THEN
+            CALL build_minimax_time_grid(num_integ_points, Emin, Emax, grid, &
+                                         time_scaling=2.0_dp, time_weight_scaling=2.0_dp)
+            CALL fit_minimax_transforms(grid, Emin, Emax, qs_env%mp2_env%ri_g0w0%regularization_minimax, &
+                                        build_sine=do_gw_im_time, max_fit_error=max_error_min)
+         END IF
+      END IF
 
       IF (num_integ_points > 20 .AND. e_range < 100.0_dp) THEN
          IF (unit_nr > 0) THEN

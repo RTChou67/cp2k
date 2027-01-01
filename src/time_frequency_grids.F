@@ -49,7 +49,8 @@ MODULE time_frequency_grids
    INTEGER, PARAMETER, PUBLIC :: positive_time = 1, negative_time = 2
 
    PUBLIC :: build_clenshaw_grid, build_finite_temperature_minimax_grid, &
-             build_finite_temperature_sigma_grid, build_minimax_time_frequency_grid, &
+             build_finite_temperature_sigma_grid, build_minimax_frequency_grid, &
+             build_minimax_time_grid, fit_minimax_transforms, &
              minimax_energy_range_kept_in_input, test_least_square_ft, &
              time_frequency_grid_release, time_frequency_grid_type, transform_time_to_frequency
 
@@ -221,117 +222,140 @@ CONTAINS
    END SUBROUTINE minimax_energy_range_kept_in_input
 
 ! **************************************************************************************************
-!> \brief Build a native minimax time/frequency grid.
-!> \param num_points Number of minimax points.
+!> \brief Start a native minimax grid with frequency points and weights.
+!> \param num_points Number of quadrature points.
 !> \param energy_min Lower end of the physical energy interval.
 !> \param energy_max Upper end of the physical energy interval.
-!> \param regularization Regularization used for the fitted transform weights.
-!> \param num_points_per_magnitude Number of fitting points per decade.
-!> \param grid Grid object to fill.
-!> \param build_frequency Whether to construct the frequency components.
-!> \param build_time Whether to construct the imaginary-time components.
-!> \param build_transforms Whether to construct the complete time/frequency transform matrices.
-!> \param build_sine Whether to construct the sine time-to-frequency matrix.
-!> \param time_scaling Scaling applied to the imaginary-time abscissas.
-!> \param time_weight_scaling Scaling applied to the imaginary-time weights.
-!> \param max_fit_error Maximum fitting error across all requested transforms.
-!> \param print_warning Whether the minimax coefficient routine prints warnings.
-!> \param rcond If present and > 0, relative SVD cutoff of the fitted transform weights, used
-!>        instead of the regularization.
-!> \param fit_energy_max If present, upper end of the fitting interval of the weights τ -> ω; the
-!>        time and frequency points stay those of [energy_min, energy_max]
+!> \param grid Frequency grid to initialize.
+!> \param print_warning Whether to warn about the tabulated energy range.
 ! **************************************************************************************************
-   SUBROUTINE build_minimax_time_frequency_grid(num_points, energy_min, energy_max, regularization, &
-                                                num_points_per_magnitude, grid, build_frequency, build_time, &
-                                                build_transforms, build_sine, time_scaling, time_weight_scaling, &
-                                                max_fit_error, print_warning, rcond, fit_energy_max)
-
+   SUBROUTINE build_minimax_frequency_grid(num_points, energy_min, energy_max, grid, print_warning)
       INTEGER, INTENT(IN)                                :: num_points
-      REAL(KIND=dp), INTENT(IN)                          :: energy_min, energy_max, regularization
-      INTEGER, INTENT(IN)                                :: num_points_per_magnitude
+      REAL(KIND=dp), INTENT(IN)                          :: energy_min, energy_max
       TYPE(time_frequency_grid_type), INTENT(OUT)        :: grid
-      LOGICAL, INTENT(IN)                                :: build_frequency, build_time, &
-                                                            build_transforms, build_sine
-      REAL(KIND=dp), INTENT(IN)                          :: time_scaling, time_weight_scaling
-      REAL(KIND=dp), INTENT(OUT)                         :: max_fit_error
       LOGICAL, INTENT(IN)                                :: print_warning
-      REAL(KIND=dp), INTENT(IN), OPTIONAL                :: rcond, fit_energy_max
 
-      CHARACTER(LEN=*), PARAMETER :: routineN = 'build_minimax_time_frequency_grid'
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'build_minimax_frequency_grid'
 
       INTEGER                                            :: handle, ierr
-      REAL(KIND=dp)                                      :: e_range, max_error, t_to_w_max
-      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: points_and_weights
+      REAL(KIND=dp)                                      :: e_range
+      REAL(KIND=dp), ALLOCATABLE                         :: points_and_weights(:)
 
       CALL timeset(routineN, handle)
 
-      CPASSERT(num_points > 0)
-      CPASSERT(energy_min > 0.0_dp)
-      CPASSERT(energy_max >= energy_min)
-      CPASSERT(time_scaling > 0.0_dp)
-      CPASSERT(time_weight_scaling > 0.0_dp)
-      CPASSERT(.NOT. build_transforms .OR. (build_frequency .AND. build_time))
-      CPASSERT(.NOT. build_sine .OR. build_transforms)
-      max_error = 0.0_dp
+      CPASSERT(num_points > 0 .AND. energy_min > 0.0_dp .AND. energy_max >= energy_min)
+      e_range = energy_max/energy_min
+      ALLOCATE (points_and_weights(2*num_points))
+      IF (num_points <= 20) THEN
+         CALL get_rpa_minimax_coeff(num_points, e_range, points_and_weights, ierr, print_warning)
+      ELSE
+         CALL get_rpa_minimax_coeff_larger_grid(num_points, e_range, points_and_weights)
+      END IF
 
+      ALLOCATE (grid%frequency(num_points))
+      ALLOCATE (grid%frequency_weights(num_points))
+      grid%frequency(:) = points_and_weights(1:num_points)*energy_min
+      grid%frequency_weights(:) = points_and_weights(num_points + 1:)*energy_min
+      IF (num_points > 20) grid%frequency_weights(:) = grid%frequency_weights(:)*4.0_dp
+
+      CALL timestop(handle)
+   END SUBROUTINE build_minimax_frequency_grid
+
+! **************************************************************************************************
+!> \brief Add imaginary-time points and weights to an empty grid or a frequency grid.
+!> \param num_points Number of quadrature points.
+!> \param energy_min Lower end of the physical energy interval.
+!> \param energy_max Upper end of the physical energy interval.
+!> \param grid Grid to extend.
+!> \param time_scaling Divisor for the imaginary-time abscissas.
+!> \param time_weight_scaling Divisor for the imaginary-time weights.
+! **************************************************************************************************
+   SUBROUTINE build_minimax_time_grid(num_points, energy_min, energy_max, grid, time_scaling, time_weight_scaling)
+      INTEGER, INTENT(IN)                                :: num_points
+      REAL(KIND=dp), INTENT(IN)                          :: energy_min, energy_max
+      TYPE(time_frequency_grid_type), INTENT(INOUT)      :: grid
+      REAL(KIND=dp), INTENT(IN)                          :: time_scaling, time_weight_scaling
+
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'build_minimax_time_grid'
+
+      INTEGER                                            :: handle
+      REAL(KIND=dp)                                      :: e_range
+      REAL(KIND=dp), ALLOCATABLE                         :: points_and_weights(:)
+
+      CALL timeset(routineN, handle)
+
+      CPASSERT(num_points > 0 .AND. energy_min > 0.0_dp .AND. energy_max >= energy_min)
+      CPASSERT(time_scaling > 0.0_dp .AND. time_weight_scaling > 0.0_dp)
+      e_range = energy_max/energy_min
+      ALLOCATE (points_and_weights(2*num_points))
+      IF (num_points <= 20) THEN
+         CALL get_exp_minimax_coeff(num_points, e_range, points_and_weights)
+      ELSE
+         CALL get_exp_minimax_coeff_gw(num_points, e_range, points_and_weights)
+      END IF
+
+      ALLOCATE (grid%imaginary_time(num_points))
+      ALLOCATE (grid%time_weights_at_zero_frequency(num_points))
+      grid%imaginary_time(:) = points_and_weights(1:num_points)/time_scaling/energy_min
+      grid%time_weights_at_zero_frequency(:) = points_and_weights(num_points + 1:)/time_weight_scaling/energy_min
+
+      CALL timestop(handle)
+   END SUBROUTINE build_minimax_time_grid
+
+! **************************************************************************************************
+!> \brief Fit both cosine transforms and, for GW, the sine transform on the supplied grid.
+!> \param grid Grid with time and frequency quadratures.
+!> \param energy_min Lower end of the fitting interval.
+!> \param energy_max Upper end of the fitting interval for the inverse transform.
+!> \param regularization Regularization for the fitted weights.
+!> \param build_sine Whether to fit the sine time-to-frequency transform.
+!> \param max_fit_error Maximum error of the last fitted transform.
+!> \param rcond Positive relative SVD cutoff in place of regularization.
+!> \param fit_energy_max Optional extended upper bound for time-to-frequency fits only.
+! **************************************************************************************************
+   SUBROUTINE fit_minimax_transforms(grid, energy_min, energy_max, regularization, build_sine, &
+                                     max_fit_error, rcond, fit_energy_max)
+      TYPE(time_frequency_grid_type), INTENT(INOUT)      :: grid
+      REAL(KIND=dp), INTENT(IN)                          :: energy_min, energy_max, regularization
+      LOGICAL, INTENT(IN)                                :: build_sine
+      REAL(KIND=dp), INTENT(OUT), OPTIONAL               :: max_fit_error
+      REAL(KIND=dp), INTENT(IN), OPTIONAL                :: rcond, fit_energy_max
+
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'fit_minimax_transforms'
+
+      INTEGER                                            :: handle, num_points
+      REAL(KIND=dp)                                      :: max_error, t_to_w_max
+
+      CALL timeset(routineN, handle)
+
+      CPASSERT(ALLOCATED(grid%imaginary_time) .AND. ALLOCATED(grid%frequency))
+      num_points = SIZE(grid%imaginary_time)
+      CPASSERT(num_points == SIZE(grid%frequency))
+      CPASSERT(energy_min > 0.0_dp .AND. energy_max >= energy_min)
       t_to_w_max = energy_max
       IF (PRESENT(fit_energy_max)) t_to_w_max = fit_energy_max
       CPASSERT(t_to_w_max >= energy_max)
 
-      e_range = energy_max/energy_min
-      ALLOCATE (points_and_weights(2*num_points))
+      ALLOCATE (grid%cosine_time_to_frequency(num_points, num_points))
+      CALL fit_l_sq_weights(cosine_time_to_frequency, num_points, grid%imaginary_time, &
+                            grid%cosine_time_to_frequency, grid%frequency, energy_min, t_to_w_max, &
+                            max_error, regularization, rcond)
 
-      IF (build_frequency) THEN
-         IF (num_points <= 20) THEN
-            CALL get_rpa_minimax_coeff(num_points, e_range, points_and_weights, ierr, print_warning)
-         ELSE
-            CALL get_rpa_minimax_coeff_larger_grid(num_points, e_range, points_and_weights)
-         END IF
+      ALLOCATE (grid%cosine_frequency_to_time(num_points, num_points))
+      CALL fit_l_sq_weights(cosine_frequency_to_time, num_points, grid%imaginary_time, &
+                            grid%cosine_frequency_to_time, grid%frequency, energy_min, energy_max, &
+                            max_error, regularization, rcond)
 
-         ALLOCATE (grid%frequency(num_points))
-         ALLOCATE (grid%frequency_weights(num_points))
-         grid%frequency(:) = points_and_weights(1:num_points)*energy_min
-         grid%frequency_weights(:) = points_and_weights(num_points + 1:)*energy_min
-         IF (num_points > 20) grid%frequency_weights(:) = grid%frequency_weights(:)*4.0_dp
+      IF (build_sine) THEN
+         ALLOCATE (grid%sine_time_to_frequency(num_points, num_points))
+         CALL fit_l_sq_weights(sine_time_to_frequency, num_points, grid%imaginary_time, &
+                               grid%sine_time_to_frequency, grid%frequency, energy_min, t_to_w_max, &
+                               max_error, regularization, rcond)
       END IF
-
-      IF (build_time) THEN
-         IF (num_points <= 20) THEN
-            CALL get_exp_minimax_coeff(num_points, e_range, points_and_weights)
-         ELSE
-            CALL get_exp_minimax_coeff_gw(num_points, e_range, points_and_weights)
-         END IF
-
-         ALLOCATE (grid%imaginary_time(num_points))
-         ALLOCATE (grid%time_weights_at_zero_frequency(num_points))
-         grid%imaginary_time(:) = points_and_weights(1:num_points)/time_scaling/energy_min
-         grid%time_weights_at_zero_frequency(:) = points_and_weights(num_points + 1:)/time_weight_scaling/energy_min
-
-         IF (build_transforms) THEN
-            ALLOCATE (grid%cosine_time_to_frequency(num_points, num_points))
-            CALL fit_l_sq_weights(cosine_time_to_frequency, num_points, grid%imaginary_time, &
-                                  grid%cosine_time_to_frequency, grid%frequency, energy_min, t_to_w_max, &
-                                  max_error, num_points_per_magnitude, regularization, rcond)
-
-            ALLOCATE (grid%cosine_frequency_to_time(num_points, num_points))
-            CALL fit_l_sq_weights(cosine_frequency_to_time, num_points, grid%imaginary_time, &
-                                  grid%cosine_frequency_to_time, grid%frequency, energy_min, energy_max, &
-                                  max_error, num_points_per_magnitude, regularization, rcond)
-
-            IF (build_sine) THEN
-               ALLOCATE (grid%sine_time_to_frequency(num_points, num_points))
-               CALL fit_l_sq_weights(sine_time_to_frequency, num_points, grid%imaginary_time, &
-                                     grid%sine_time_to_frequency, grid%frequency, energy_min, t_to_w_max, &
-                                     max_error, num_points_per_magnitude, regularization, rcond)
-            END IF
-         END IF
-      END IF
-
-      max_fit_error = max_error
+      IF (PRESENT(max_fit_error)) max_fit_error = max_error
 
       CALL timestop(handle)
-
-   END SUBROUTINE build_minimax_time_frequency_grid
+   END SUBROUTINE fit_minimax_transforms
 
 ! **************************************************************************************************
 !> \brief Minimax time and frequency grid of the RPA grand potential at the electronic temperature
@@ -603,13 +627,12 @@ CONTAINS
 !> \param E_min Lower end of the fitting interval.
 !> \param E_max Upper end of the fitting interval.
 !> \param max_error Maximum fitting error.
-!> \param num_points_per_magnitude Number of fitting points per decade.
 !> \param regularization Regularization parameter for the pseudoinverse.
 !> \param rcond If present and > 0, singular values below rcond times the largest one are discarded
 !>        (truncated SVD) instead of applying the regularization.
 ! **************************************************************************************************
    SUBROUTINE fit_l_sq_weights(transform_kind, num_integ_points, tau_tj, weights, omega_tj, E_min, E_max, &
-                               max_error, num_points_per_magnitude, regularization, rcond)
+                               max_error, regularization, rcond)
 
       INTEGER, INTENT(IN)                                :: transform_kind, num_integ_points
       REAL(KIND=dp), DIMENSION(:), INTENT(IN)            :: tau_tj
@@ -617,11 +640,11 @@ CONTAINS
       REAL(KIND=dp), DIMENSION(:), INTENT(IN)            :: omega_tj
       REAL(KIND=dp), INTENT(IN)                          :: E_min, E_max
       REAL(KIND=dp), INTENT(OUT)                         :: max_error
-      INTEGER, INTENT(IN)                                :: num_points_per_magnitude
       REAL(KIND=dp), INTENT(IN)                          :: regularization
       REAL(KIND=dp), INTENT(IN), OPTIONAL                :: rcond
 
       CHARACTER(LEN=*), PARAMETER                        :: routineN = 'fit_l_sq_weights'
+      INTEGER, PARAMETER                                 :: num_points_per_magnitude = 200
 
       INTEGER                                            :: handle, iii, info, jjj, jquad, lwork, &
                                                             num_x_nodes
@@ -825,7 +848,7 @@ CONTAINS
             tau_tj(:) = x_tw(1:num_integ_points)/2.0_dp
 
             CALL fit_l_sq_weights(cosine_time_to_frequency, num_integ_points, tau_tj, &
-                                  weights_cos_tf_t_to_w, tj, 1.0_dp, Rc, max_error, 200, 0.0_dp)
+                                  weights_cos_tf_t_to_w, tj, 1.0_dp, Rc, max_error, 0.0_dp)
 
             IF (iw > 0) THEN
                WRITE (iw, '(T2, I3, F12.1, ES12.3)') num_integ_points, Rc, max_error
