@@ -12,7 +12,6 @@
 ! **************************************************************************************************
 MODULE time_frequency_grids
    USE cp_log_handling,                 ONLY: cp_to_string
-   USE greenx_interface,                ONLY: greenx_get_minimax_grid
    USE input_section_types,             ONLY: section_vals_type,&
                                               section_vals_val_get,&
                                               section_vals_val_set
@@ -222,7 +221,7 @@ CONTAINS
    END SUBROUTINE minimax_energy_range_kept_in_input
 
 ! **************************************************************************************************
-!> \brief Build a minimax time/frequency grid through the common backend boundary.
+!> \brief Build a native minimax time/frequency grid.
 !> \param num_points Number of minimax points.
 !> \param energy_min Lower end of the physical energy interval.
 !> \param energy_max Upper end of the physical energy interval.
@@ -237,9 +236,6 @@ CONTAINS
 !> \param time_weight_scaling Scaling applied to the imaginary-time weights.
 !> \param max_fit_error Maximum fitting error across all requested transforms.
 !> \param print_warning Whether the minimax coefficient routine prints warnings.
-!> \param unit_nr Output unit used by an external backend.
-!> \param prefer_external_backend Whether to try an available external backend first.
-!> \param used_external_backend Whether the external backend supplied the grid.
 !> \param rcond If present and > 0, relative SVD cutoff of the fitted transform weights, used
 !>        instead of the regularization.
 !> \param fit_energy_max If present, upper end of the fitting interval of the weights τ -> ω; the
@@ -248,8 +244,7 @@ CONTAINS
    SUBROUTINE build_minimax_time_frequency_grid(num_points, energy_min, energy_max, regularization, &
                                                 num_points_per_magnitude, grid, build_frequency, build_time, &
                                                 build_transforms, build_sine, time_scaling, time_weight_scaling, &
-                                                max_fit_error, print_warning, unit_nr, prefer_external_backend, &
-                                                used_external_backend, rcond, fit_energy_max)
+                                                max_fit_error, print_warning, rcond, fit_energy_max)
 
       INTEGER, INTENT(IN)                                :: num_points
       REAL(KIND=dp), INTENT(IN)                          :: energy_min, energy_max, regularization
@@ -260,35 +255,15 @@ CONTAINS
       REAL(KIND=dp), INTENT(IN)                          :: time_scaling, time_weight_scaling
       REAL(KIND=dp), INTENT(OUT)                         :: max_fit_error
       LOGICAL, INTENT(IN)                                :: print_warning
-      INTEGER, INTENT(IN)                                :: unit_nr
-      LOGICAL, INTENT(IN)                                :: prefer_external_backend
-      LOGICAL, INTENT(OUT), OPTIONAL                     :: used_external_backend
       REAL(KIND=dp), INTENT(IN), OPTIONAL                :: rcond, fit_energy_max
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'build_minimax_time_frequency_grid'
 
-      INTEGER                                            :: external_ierr, handle, ierr
+      INTEGER                                            :: handle, ierr
       REAL(KIND=dp)                                      :: e_range, max_error, t_to_w_max
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: points_and_weights
 
       CALL timeset(routineN, handle)
-
-      IF (PRESENT(used_external_backend)) used_external_backend = .FALSE.
-      IF (prefer_external_backend) THEN
-         CALL greenx_get_minimax_grid(unit_nr, num_points, energy_min, energy_max, regularization, &
-                                      grid%imaginary_time, grid%time_weights_at_zero_frequency, &
-                                      grid%frequency, grid%frequency_weights, &
-                                      grid%cosine_time_to_frequency, &
-                                      grid%cosine_frequency_to_time, &
-                                      grid%sine_time_to_frequency, external_ierr)
-         IF (external_ierr == 0) THEN
-            max_fit_error = 0.0_dp
-            IF (PRESENT(used_external_backend)) used_external_backend = .TRUE.
-            CALL timestop(handle)
-            RETURN
-         END IF
-         CALL time_frequency_grid_release(grid)
-      END IF
 
       CPASSERT(num_points > 0)
       CPASSERT(energy_min > 0.0_dp)

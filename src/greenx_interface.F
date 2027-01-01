@@ -23,6 +23,7 @@ MODULE greenx_interface
    USE input_section_types, ONLY: section_vals_type
    USE machine, ONLY: m_flush
    USE physcon, ONLY: evolt
+   USE time_frequency_grids, ONLY: time_frequency_grid_type
 #if defined (__GREENX)
    USE gx_ac, ONLY: create_thiele_pade, &
                     evaluate_thiele_pade_at, &
@@ -51,28 +52,14 @@ CONTAINS
 !> \param emin Lower energy bound.
 !> \param emax Upper energy bound.
 !> \param regularization_minimax Regularization of the minimax fit.
-!> \param imaginary_time Imaginary-time grid points.
-!> \param time_weights_at_zero_frequency Imaginary-time weights.
-!> \param frequency Frequency grid points.
-!> \param frequency_weights Frequency weights.
-!> \param cosine_time_to_frequency Cosine time-to-frequency matrix, including cosine factors.
-!> \param cosine_frequency_to_time Cosine frequency-to-time matrix, including cosine factors.
-!> \param sine_time_to_frequency Sine time-to-frequency matrix, including sine factors.
+!> \param grid Time/frequency grid supplied by GreenX on success.
 !> \param ierr Zero if GreenX supplied a grid, nonzero otherwise.
 ! **************************************************************************************************
-   SUBROUTINE greenx_get_minimax_grid(unit_nr, num_integ_points, emin, emax, regularization_minimax, &
-                                      imaginary_time, time_weights_at_zero_frequency, frequency, &
-                                      frequency_weights, cosine_time_to_frequency, &
-                                      cosine_frequency_to_time, sine_time_to_frequency, ierr)
+   SUBROUTINE greenx_get_minimax_grid(unit_nr, num_integ_points, emin, emax, regularization_minimax, grid, ierr)
 
       INTEGER, INTENT(IN)                                :: unit_nr, num_integ_points
       REAL(KIND=dp), INTENT(IN)                          :: emin, emax, regularization_minimax
-      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:), INTENT(OUT) :: imaginary_time, &
-                                                               time_weights_at_zero_frequency, &
-                                                               frequency, frequency_weights
-      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :), INTENT(OUT) :: cosine_time_to_frequency, &
-                                                                  cosine_frequency_to_time, &
-                                                                  sine_time_to_frequency
+      TYPE(time_frequency_grid_type), INTENT(OUT)        :: grid
       INTEGER, INTENT(OUT)                               :: ierr
 
 #if defined (__GREENX)
@@ -80,14 +67,14 @@ CONTAINS
       REAL(KIND=dp)                                      :: cosft_duality_error_greenx, &
                                                             max_errors_greenx(3)
 
-      CALL gx_minimax_grid(num_integ_points, emin, emax, imaginary_time, &
-                           time_weights_at_zero_frequency, frequency, frequency_weights, &
-                           cosine_time_to_frequency, cosine_frequency_to_time, &
-                           sine_time_to_frequency, max_errors_greenx, cosft_duality_error_greenx, ierr, &
+      CALL gx_minimax_grid(num_integ_points, emin, emax, grid%imaginary_time, &
+                           grid%time_weights_at_zero_frequency, grid%frequency, grid%frequency_weights, &
+                           grid%cosine_time_to_frequency, grid%cosine_frequency_to_time, &
+                           grid%sine_time_to_frequency, max_errors_greenx, cosft_duality_error_greenx, ierr, &
                            bare_cos_sin_weights=.FALSE., regularization=regularization_minimax)
       IF (ierr == 0) THEN
          ! Factor 4 is hard-coded in the RPA weights in the internal CP2K minimax routines
-         frequency_weights(:) = frequency_weights(:)*4.0_dp
+         grid%frequency_weights(:) = grid%frequency_weights(:)*4.0_dp
          IF (unit_nr > 0) THEN
             WRITE (UNIT=unit_nr, FMT="(T3,A,T75,i6)") &
                "GREENX MINIMAX_INFO| Number of integration points:", num_integ_points
@@ -100,13 +87,13 @@ CONTAINS
             WRITE (UNIT=unit_nr, FMT="(T3,A,T54,A,T72,A)") &
                "GREENX MINIMAX_INFO| Frequency grid (scaled):", "Weights", "Abscissas"
             DO gi = 1, num_integ_points
-               WRITE (UNIT=unit_nr, FMT="(T41,F20.10,F20.10)") frequency_weights(gi), frequency(gi)
+               WRITE (UNIT=unit_nr, FMT="(T41,F20.10,F20.10)") grid%frequency_weights(gi), grid%frequency(gi)
             END DO
             WRITE (UNIT=unit_nr, FMT="(T3,A,T54,A,T72,A)") &
                "GREENX MINIMAX_INFO| Time grid (scaled):", "Weights", "Abscissas"
             DO gi = 1, num_integ_points
                WRITE (UNIT=unit_nr, FMT="(T41,F20.10,F20.10)") &
-                  time_weights_at_zero_frequency(gi), imaginary_time(gi)
+                  grid%time_weights_at_zero_frequency(gi), grid%imaginary_time(gi)
             END DO
             CALL m_flush(unit_nr)
          END IF
@@ -124,13 +111,7 @@ CONTAINS
       MARK_USED(emin)
       MARK_USED(emax)
       MARK_USED(regularization_minimax)
-      MARK_USED(imaginary_time)
-      MARK_USED(time_weights_at_zero_frequency)
-      MARK_USED(frequency)
-      MARK_USED(frequency_weights)
-      MARK_USED(cosine_time_to_frequency)
-      MARK_USED(cosine_frequency_to_time)
-      MARK_USED(sine_time_to_frequency)
+      MARK_USED(grid)
 #endif
 
    END SUBROUTINE greenx_get_minimax_grid

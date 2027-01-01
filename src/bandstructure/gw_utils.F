@@ -4097,8 +4097,7 @@ CONTAINS
                                                 build_frequency=.TRUE., build_time=.FALSE., &
                                                 build_transforms=.FALSE., build_sine=.FALSE., &
                                                 time_scaling=2.0_dp, time_weight_scaling=1.0_dp, &
-                                                max_fit_error=unused_error, print_warning=.FALSE., &
-                                                unit_nr=0, prefer_external_backend=.FALSE.)
+                                                max_fit_error=unused_error, print_warning=.FALSE.)
          ! ν_n = (2n+1)πk_BT closest to ω_j; ω_j with the same closest ν_n give one point. Σ(iτ) on
          ! (-β/2, β/2) determines Σ(iω) only at the ν_n: in between, the fit error of the transform
          ! is 1E-3 to 0.3 for ω < 10 k_BT
@@ -4258,8 +4257,7 @@ CONTAINS
                                              num_points_per_magnitude, bs_env%time_frequency_grid, &
                                              build_frequency=.TRUE., build_time=.TRUE., build_transforms=.TRUE., &
                                              build_sine=.TRUE., time_scaling=2.0_dp, time_weight_scaling=1.0_dp, &
-                                             max_fit_error=max_error_min, print_warning=.FALSE., unit_nr=0, &
-                                             prefer_external_backend=.FALSE.)
+                                             max_fit_error=max_error_min, print_warning=.FALSE.)
 
       ! Σ^c(iτ) -> Σ^c(iω) has its own weights: for NEVANLINNA, a truncated SVD keeps the samples
       ! of Σ^c(iω) causal, and the fit reaches up to sigma_fit_scale*E_max, as the poles of Σ^c at
@@ -4270,8 +4268,7 @@ CONTAINS
                                                 num_points_per_magnitude, bs_env%time_frequency_grid_sigma, &
                                                 build_frequency=.TRUE., build_time=.TRUE., build_transforms=.TRUE., &
                                                 build_sine=.TRUE., time_scaling=2.0_dp, time_weight_scaling=1.0_dp, &
-                                                max_fit_error=max_error_sigma, print_warning=.FALSE., unit_nr=0, &
-                                                prefer_external_backend=.FALSE., &
+                                                max_fit_error=max_error_sigma, print_warning=.FALSE., &
                                                 rcond=nevanlinna_rcond_weights, &
                                                 fit_energy_max=nevanlinna_sigma_fit_scale*E_max)
       ELSE

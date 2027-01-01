@@ -47,6 +47,7 @@ MODULE rpa_main
    USE dgemm_counter_types,             ONLY: dgemm_counter_init,&
                                               dgemm_counter_type,&
                                               dgemm_counter_write
+   USE greenx_interface,                ONLY: greenx_get_minimax_grid
    USE group_dist_types,                ONLY: get_group_dist,&
                                               group_dist_d1_type,&
                                               maxsize,&
@@ -1936,8 +1937,7 @@ CONTAINS
       CHARACTER(LEN=*), PARAMETER                        :: routineN = 'get_minimax_grid'
       INTEGER, PARAMETER                                 :: num_points_per_magnitude = 200
 
-      INTEGER                                            :: handle, jquad
-      LOGICAL                                            :: used_external_backend
+      INTEGER                                            :: handle, ierr, jquad
       REAL(KIND=dp)                                      :: E_Range, Emax, Emin, max_error_min
 
       CALL timeset(routineN, handle)
@@ -1955,6 +1955,15 @@ CONTAINS
                       "strongly spin-asymmetric systems.")
       END IF
 
+      ! GreenX reports its own diagnostics. Discard any partial grid before the native build.
+      CALL greenx_get_minimax_grid(unit_nr, num_integ_points, Emin, Emax, &
+                                   qs_env%mp2_env%ri_g0w0%regularization_minimax, grid, ierr)
+      IF (ierr == 0) THEN
+         CALL timestop(handle)
+         RETURN
+      END IF
+      CALL time_frequency_grid_release(grid)
+
       CALL build_minimax_time_frequency_grid(num_integ_points, Emin, Emax, &
                                              qs_env%mp2_env%ri_g0w0%regularization_minimax, &
                                              num_points_per_magnitude, grid, &
@@ -1964,15 +1973,7 @@ CONTAINS
                                              build_sine=do_im_time .AND. (.NOT. do_ri_sos_laplace_mp2) .AND. do_gw_im_time, &
                                              time_scaling=MERGE(1.0_dp, 2.0_dp, do_ri_sos_laplace_mp2), &
                                              time_weight_scaling=MERGE(1.0_dp, 2.0_dp, do_ri_sos_laplace_mp2), &
-                                             max_fit_error=max_error_min, print_warning=.TRUE., unit_nr=unit_nr, &
-                                             prefer_external_backend=.TRUE., used_external_backend=used_external_backend)
-
-      ! Keep the native diagnostics and warning behavior in this RPA policy wrapper. The external
-      ! backend reports its diagnostics from the grid builder.
-      IF (used_external_backend) THEN
-         CALL timestop(handle)
-         RETURN
-      END IF
+                                             max_fit_error=max_error_min, print_warning=.TRUE.)
 
       IF (num_integ_points > 20 .AND. e_range < 100.0_dp) THEN
          IF (unit_nr > 0) THEN
