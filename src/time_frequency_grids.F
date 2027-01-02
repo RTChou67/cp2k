@@ -310,7 +310,7 @@ CONTAINS
 !> \param regularization Regularization for the fitted weights.
 !> \param build_inverse Whether to fit the cosine frequency-to-time transform.
 !> \param build_sine Whether to fit the sine time-to-frequency transform.
-!> \param max_fit_error Maximum error of the last fitted transform.
+!> \param max_fit_error Maximum absolute error across all requested transforms.
 !> \param rcond Positive relative SVD cutoff in place of regularization.
 ! **************************************************************************************************
    SUBROUTINE fit_minimax_transforms(grid, energy_min, energy_max, regularization, build_inverse, &
@@ -324,7 +324,7 @@ CONTAINS
       CHARACTER(LEN=*), PARAMETER :: routineN = 'fit_minimax_transforms'
 
       INTEGER                                            :: handle, num_points
-      REAL(KIND=dp)                                      :: max_error
+      REAL(KIND=dp)                                      :: fit_errors(3)
 
       CALL timeset(routineN, handle)
 
@@ -333,25 +333,26 @@ CONTAINS
       CPASSERT(num_points == SIZE(grid%frequency))
       CPASSERT(energy_min > 0.0_dp .AND. energy_max >= energy_min)
 
+      fit_errors = 0.0_dp
       ALLOCATE (grid%cosine_time_to_frequency(num_points, num_points))
       CALL fit_l_sq_weights(cosine_time_to_frequency, num_points, grid%imaginary_time, &
                             grid%cosine_time_to_frequency, grid%frequency, energy_min, energy_max, &
-                            max_error, regularization, rcond)
+                            fit_errors(cosine_time_to_frequency), regularization, rcond)
 
       IF (build_inverse) THEN
          ALLOCATE (grid%cosine_frequency_to_time(num_points, num_points))
          CALL fit_l_sq_weights(cosine_frequency_to_time, num_points, grid%imaginary_time, &
                                grid%cosine_frequency_to_time, grid%frequency, energy_min, energy_max, &
-                               max_error, regularization, rcond)
+                               fit_errors(cosine_frequency_to_time), regularization, rcond)
       END IF
 
       IF (build_sine) THEN
          ALLOCATE (grid%sine_time_to_frequency(num_points, num_points))
          CALL fit_l_sq_weights(sine_time_to_frequency, num_points, grid%imaginary_time, &
                                grid%sine_time_to_frequency, grid%frequency, energy_min, energy_max, &
-                               max_error, regularization, rcond)
+                               fit_errors(sine_time_to_frequency), regularization, rcond)
       END IF
-      IF (PRESENT(max_fit_error)) max_fit_error = max_error
+      IF (PRESENT(max_fit_error)) max_fit_error = MAXVAL(fit_errors)
 
       CALL timestop(handle)
    END SUBROUTINE fit_minimax_transforms
