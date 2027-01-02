@@ -1974,7 +1974,7 @@ CONTAINS
             CALL build_minimax_time_grid(num_integ_points, Emin, Emax, grid, &
                                          time_scaling=2.0_dp, time_weight_scaling=2.0_dp)
             CALL fit_minimax_transforms(grid, Emin, Emax, qs_env%mp2_env%ri_g0w0%regularization_minimax, &
-                                        build_sine=do_gw_im_time, max_fit_error=max_error_min)
+                                        build_inverse=.TRUE., build_sine=do_gw_im_time, max_fit_error=max_error_min)
          END IF
       END IF
 

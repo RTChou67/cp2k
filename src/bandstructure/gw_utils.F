@@ -4242,8 +4242,10 @@ CONTAINS
                                         bs_env%time_frequency_grid, print_warning=.FALSE.)
       CALL build_minimax_time_grid(num_time_freq_points, E_min_grid, E_max_grid, bs_env%time_frequency_grid, &
                                    time_scaling=2.0_dp, time_weight_scaling=1.0_dp)
+      ! Only the self-energy needs a sine transform. Nevanlinna fits it on its own grid below.
       CALL fit_minimax_transforms(bs_env%time_frequency_grid, E_min_grid, E_max_grid, &
-                                  bs_env%regularization_minimax, build_sine=.TRUE.)
+                                  bs_env%regularization_minimax, build_inverse=.TRUE., &
+                                  build_sine=bs_env%ac_method /= gw_ac_nevanlinna)
 
       ! Σ^c(iτ) -> Σ^c(iω) has its own weights: for NEVANLINNA, a truncated SVD keeps the samples
       ! of Σ^c(iω) causal, and the fit reaches up to sigma_fit_scale*E_max, as the poles of Σ^c at
@@ -4254,10 +4256,9 @@ CONTAINS
                                            bs_env%time_frequency_grid_sigma, print_warning=.FALSE.)
          CALL build_minimax_time_grid(num_time_freq_points, E_min, E_max, bs_env%time_frequency_grid_sigma, &
                                       time_scaling=2.0_dp, time_weight_scaling=1.0_dp)
-         CALL fit_minimax_transforms(bs_env%time_frequency_grid_sigma, E_min, E_max, &
-                                     bs_env%regularization_minimax, build_sine=.TRUE., &
-                                     rcond=nevanlinna_rcond_weights, &
-                                     fit_energy_max=nevanlinna_sigma_fit_scale*E_max)
+         CALL fit_minimax_transforms(bs_env%time_frequency_grid_sigma, E_min, nevanlinna_sigma_fit_scale*E_max, &
+                                     bs_env%regularization_minimax, build_inverse=.FALSE., build_sine=.TRUE., &
+                                     rcond=nevanlinna_rcond_weights)
       ELSE
          bs_env%time_frequency_grid_sigma = bs_env%time_frequency_grid
       END IF

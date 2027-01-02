@@ -303,28 +303,28 @@ CONTAINS
    END SUBROUTINE build_minimax_time_grid
 
 ! **************************************************************************************************
-!> \brief Fit both cosine transforms and, for GW, the sine transform on the supplied grid.
+!> \brief Fit the forward cosine transform and the requested inverse cosine and forward sine transforms.
 !> \param grid Grid with time and frequency quadratures.
 !> \param energy_min Lower end of the fitting interval.
-!> \param energy_max Upper end of the fitting interval for the inverse transform.
+!> \param energy_max Upper end of the fitting interval. The quadrature nodes are unchanged.
 !> \param regularization Regularization for the fitted weights.
+!> \param build_inverse Whether to fit the cosine frequency-to-time transform.
 !> \param build_sine Whether to fit the sine time-to-frequency transform.
 !> \param max_fit_error Maximum error of the last fitted transform.
 !> \param rcond Positive relative SVD cutoff in place of regularization.
-!> \param fit_energy_max Optional extended upper bound for time-to-frequency fits only.
 ! **************************************************************************************************
-   SUBROUTINE fit_minimax_transforms(grid, energy_min, energy_max, regularization, build_sine, &
-                                     max_fit_error, rcond, fit_energy_max)
+   SUBROUTINE fit_minimax_transforms(grid, energy_min, energy_max, regularization, build_inverse, &
+                                     build_sine, max_fit_error, rcond)
       TYPE(time_frequency_grid_type), INTENT(INOUT)      :: grid
       REAL(KIND=dp), INTENT(IN)                          :: energy_min, energy_max, regularization
-      LOGICAL, INTENT(IN)                                :: build_sine
+      LOGICAL, INTENT(IN)                                :: build_inverse, build_sine
       REAL(KIND=dp), INTENT(OUT), OPTIONAL               :: max_fit_error
-      REAL(KIND=dp), INTENT(IN), OPTIONAL                :: rcond, fit_energy_max
+      REAL(KIND=dp), INTENT(IN), OPTIONAL                :: rcond
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'fit_minimax_transforms'
 
       INTEGER                                            :: handle, num_points
-      REAL(KIND=dp)                                      :: max_error, t_to_w_max
+      REAL(KIND=dp)                                      :: max_error
 
       CALL timeset(routineN, handle)
 
@@ -332,24 +332,23 @@ CONTAINS
       num_points = SIZE(grid%imaginary_time)
       CPASSERT(num_points == SIZE(grid%frequency))
       CPASSERT(energy_min > 0.0_dp .AND. energy_max >= energy_min)
-      t_to_w_max = energy_max
-      IF (PRESENT(fit_energy_max)) t_to_w_max = fit_energy_max
-      CPASSERT(t_to_w_max >= energy_max)
 
       ALLOCATE (grid%cosine_time_to_frequency(num_points, num_points))
       CALL fit_l_sq_weights(cosine_time_to_frequency, num_points, grid%imaginary_time, &
-                            grid%cosine_time_to_frequency, grid%frequency, energy_min, t_to_w_max, &
+                            grid%cosine_time_to_frequency, grid%frequency, energy_min, energy_max, &
                             max_error, regularization, rcond)
 
-      ALLOCATE (grid%cosine_frequency_to_time(num_points, num_points))
-      CALL fit_l_sq_weights(cosine_frequency_to_time, num_points, grid%imaginary_time, &
-                            grid%cosine_frequency_to_time, grid%frequency, energy_min, energy_max, &
-                            max_error, regularization, rcond)
+      IF (build_inverse) THEN
+         ALLOCATE (grid%cosine_frequency_to_time(num_points, num_points))
+         CALL fit_l_sq_weights(cosine_frequency_to_time, num_points, grid%imaginary_time, &
+                               grid%cosine_frequency_to_time, grid%frequency, energy_min, energy_max, &
+                               max_error, regularization, rcond)
+      END IF
 
       IF (build_sine) THEN
          ALLOCATE (grid%sine_time_to_frequency(num_points, num_points))
          CALL fit_l_sq_weights(sine_time_to_frequency, num_points, grid%imaginary_time, &
-                               grid%sine_time_to_frequency, grid%frequency, energy_min, t_to_w_max, &
+                               grid%sine_time_to_frequency, grid%frequency, energy_min, energy_max, &
                                max_error, regularization, rcond)
       END IF
       IF (PRESENT(max_fit_error)) max_fit_error = max_error
